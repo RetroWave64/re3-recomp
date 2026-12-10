@@ -1,0 +1,2421 @@
+diff --git a/runtime/win32hle/d3d_gles.c b/runtime/win32hle/d3d_gles.c
+new file mode 100644
+index 0000000..ffad87f
+--- /dev/null
++++ b/runtime/win32hle/d3d_gles.c
+@@ -0,0 +1,1404 @@
++/*
++ * d3d_gles.c - Direct3D's drawing on the GPU, through OpenGL ES 3.0 (Android;
++ * written for a Mali-G57): the renderer d3d_gpu.h describes, in place of
++ * d3d_raster.c. A port of d3d_metal.m, which it follows function by function.
++ *
++ * Every surface Direct3D draws into gets a texture (RGBA8, whatever the
++ * surface's own format) in a framebuffer of its own, and its z-buffer a
++ * 16-bit depth renderbuffer. Triangles go in batches: consecutive ones with
++ * the same state are one draw. The fragment shader is d3d_raster.c's shade()
++ * - stage 0's colour and alpha operations, colour key, alpha test, specular
++ * and fog - with the texture read texel by texel as it reads it, so both
++ * renderers draw alike; blending and the depth test are the GPU's own.
++ *
++ * Where it differs from the Metal renderer:
++ * - Depth. ES has no depth clamp, and the rasteriser clamps z rather than
++ *   clipping it, so the vertex shader puts every vertex at clip z 0 and the
++ *   fragment shader writes the depth: z linear in screen space, clamped, and
++ *   cut to 16 bits the way the rasteriser's z-buffer is.
++ * - Rows. A framebuffer's row 0 is the surface's top row (y is not flipped
++ *   on the way in), so pixels read back are already in the surface's order.
++ * - Pixels between memory and the GPU are converted here, on the CPU, with
++ *   tables (ES 3.0 has no compute shaders): up with glTexSubImage2D, down
++ *   through a pixel buffer object, so a download that need not be waited
++ *   for (the frame the presenter shows) is not.
++ * - There is nothing like a command buffer to commit: GL keeps the order.
++ *
++ * The context is the host's (d3d_gles.h): every entry point that draws asks
++ * for it first, since the presenter's own context may be current.
++ */
++#include <GLES3/gl3.h>
++#include <math.h>
++#include <pthread.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "d3d_gpu.h"
++#include "d3d_gles.h"
++
++uint32_t hle_ticks_ms(void);                             /* win32hle.h */
++
++int (*hle_d3d_gles_enter)(void);
++static int enter(void) { return !hle_d3d_gles_enter || hle_d3d_gles_enter() == 0; }
++
++/* ---- the shaders ---- */
++static const char *k_vs =
++"#version 300 es\n"
++"layout(location = 0) in vec4 a_p;\n"                    /* x, y, z, rhw: screen space */
++"layout(location = 1) in vec4 a_dif;\n"
++"layout(location = 2) in vec4 a_spec;\n"                 /* specular, and the fog factor in w */
++"layout(location = 3) in vec2 a_uv;\n"
++"uniform vec2 u_size;\n"
++"out vec4 v_dif;\n"
++"out vec4 v_spec;\n"
++"out vec2 v_uv;\n"
++"out float v_zw;\n"
++"void main() {\n"
++"    float w = 1.0 / a_p.w;\n"
++/* Row 0 is the top row: y is not flipped. z: see the fragment shader. */
++"    gl_Position = vec4((a_p.x / u_size.x * 2.0 - 1.0) * w, (a_p.y / u_size.y * 2.0 - 1.0) * w, 0.0, w);\n"
++"    v_dif = a_dif, v_spec = a_spec, v_uv = a_uv, v_zw = a_p.z * w;\n"
++"    gl_PointSize = 1.0;\n"
++"}\n";
++
++/* What a draw is shaded with: rstate_t's per-pixel part.
++ * u_a: tex, colorkey, bilinear, wrap_u; u_b: wrap_v, colorop, colorarg1, colorarg2;
++ * u_c: alphaop, alphaarg1, alphaarg2, alphatest; u_d: alphafunc, specular, fog, depth;
++ * u_fogc.w: alpharef */
++static const char *k_fs =
++"#version 300 es\n"
++"precision highp float;\n"
++"precision highp int;\n"
++"uniform highp sampler2D u_tx;\n"
++"uniform highp sampler2D u_kt;\n"
++"uniform ivec4 u_a, u_b, u_c, u_d;\n"
++"uniform vec4 u_tf, u_fogc;\n"
++"in vec4 v_dif;\n"
++"in vec4 v_spec;\n"
++"in vec2 v_uv;\n"
++"in float v_zw;\n"
++"out vec4 o_col;\n"
++"bool cmp(int f, float a, float b) {\n"
++"    if (f == 1) return false;\n"
++"    if (f == 2) return a < b;\n"
++"    if (f == 3) return a == b;\n"
++"    if (f == 4) return a <= b;\n"
++"    if (f == 5) return a > b;\n"
++"    if (f == 6) return a != b;\n"
++"    if (f == 7) return a >= b;\n"
++"    return true;\n"
++"}\n"
++"vec4 arg(int a, vec4 tex, vec4 dif, vec4 tf) {\n"
++"    int k = a & 15;\n"
++"    vec4 o = k == 2 ? tex : k == 3 ? tf : dif;\n"
++"    if ((a & 32) != 0) o = vec4(o.w);\n"
++"    if ((a & 16) != 0) o = 1.0 - o;\n"
++"    return o;\n"
++"}\n"
++"vec4 op(int o, vec4 a, vec4 b) {\n"
++"    if (o == 2) return a;\n"
++"    if (o == 3) return b;\n"
++"    if (o == 4) return a * b;\n"
++"    if (o == 5) return min(a * b * 2.0, vec4(1.0));\n"
++"    if (o == 6) return min(a * b * 4.0, vec4(1.0));\n"
++"    if (o == 7) return min(a + b, vec4(1.0));\n"
++"    if (o == 8) return clamp(a + b - 0.5, vec4(0.0), vec4(1.0));\n"
++"    if (o == 10) return max(a - b, vec4(0.0));\n"
++"    if (o == 11) return min(a + b - a * b, vec4(1.0));\n"
++"    return b;\n"
++"}\n"
++/* % of a negative int is undefined in ES: through floor. */
++"int wrapi(int i, int n, bool w) {\n"
++"    if (!w) return clamp(i, 0, n - 1);\n"
++"    i -= int(floor(float(i) / float(n))) * n;\n"
++"    if (i < 0) i += n;\n"
++"    if (i >= n) i -= n;\n"
++"    return i;\n"
++"}\n"
++"void main() {\n"
++"    vec4 dif = v_dif, tex = vec4(1.0), col;\n"
++"    bool has = u_a.x != 0, ck = u_a.y != 0;\n"
++"    if (has) {\n"
++"        ivec2 sz = textureSize(u_tx, 0);\n"
++"        bool wu = u_a.w != 0, wv = u_b.x != 0;\n"
++"        if (u_a.z == 0) {\n"
++"            ivec2 p = ivec2(wrapi(int(floor(v_uv.x * float(sz.x))), sz.x, wu), wrapi(int(floor(v_uv.y * float(sz.y))), sz.y, wv));\n"
++"            tex = texelFetch(u_tx, p, 0);\n"
++"            if (ck && texelFetch(u_kt, p, 0).r != 0.0) discard;\n"
++"        } else {\n"
++"            float x = v_uv.x * float(sz.x) - 0.5, y = v_uv.y * float(sz.y) - 0.5;\n"
++"            float x0 = floor(x), y0 = floor(y);\n"
++/* The rasteriser's weights are in 256ths. */
++"            float fx = floor((x - x0) * 256.0) / 256.0, fy = floor((y - y0) * 256.0) / 256.0;\n"
++"            int xa = wrapi(int(x0), sz.x, wu), xb = wrapi(int(x0) + 1, sz.x, wu);\n"
++"            int ya = wrapi(int(y0), sz.y, wv), yb = wrapi(int(y0) + 1, sz.y, wv);\n"
++/* A keyed texel counts as transparent black, so edges fade instead of fringing. */
++"            vec4 acc = vec4(0.0);\n"
++"            float kw = 0.0, wt;\n"
++"            ivec2 p;\n"
++"            p = ivec2(xa, ya), wt = (1.0 - fx) * (1.0 - fy);\n"
++"            if (ck && texelFetch(u_kt, p, 0).r != 0.0) kw += wt; else acc += texelFetch(u_tx, p, 0) * wt;\n"
++"            p = ivec2(xb, ya), wt = fx * (1.0 - fy);\n"
++"            if (ck && texelFetch(u_kt, p, 0).r != 0.0) kw += wt; else acc += texelFetch(u_tx, p, 0) * wt;\n"
++"            p = ivec2(xa, yb), wt = (1.0 - fx) * fy;\n"
++"            if (ck && texelFetch(u_kt, p, 0).r != 0.0) kw += wt; else acc += texelFetch(u_tx, p, 0) * wt;\n"
++"            p = ivec2(xb, yb), wt = fx * fy;\n"
++"            if (ck && texelFetch(u_kt, p, 0).r != 0.0) kw += wt; else acc += texelFetch(u_tx, p, 0) * wt;\n"
++"            if (ck && kw > 0.5) discard;\n"
++"            tex = acc;\n"
++"        }\n"
++"    }\n"
++"    col.xyz = has && u_b.y != 1 ? op(u_b.y, arg(u_b.z, tex, dif, u_tf), arg(u_b.w, tex, dif, u_tf)).xyz : dif.xyz;\n"
++"    col.w = has && u_c.x != 1 ? op(u_c.x, arg(u_c.y, tex, dif, u_tf), arg(u_c.z, tex, dif, u_tf)).w : dif.w;\n"
++"    if (u_c.w != 0 && !cmp(u_d.x, col.w * 255.0, u_fogc.w)) discard;\n"
++"    if (u_d.y != 0) col.xyz = min(col.xyz + v_spec.xyz, vec3(1.0));\n"
++"    if (u_d.z != 0) { float f = clamp(v_spec.w, 0.0, 1.0); col.xyz = col.xyz * f + u_fogc.xyz * (1.0 - f); }\n"
++/* z times w, interpolated with perspective, times 1/w is z linear in screen
++ * space: what the rasteriser steps. Clamped, and in 65535ths as its z-buffer. */
++"    if (u_d.w != 0) gl_FragDepth = floor(clamp(v_zw * gl_FragCoord.w, 0.0, 1.0) * 65535.0) / 65535.0;\n"
++"    else gl_FragDepth = 0.0;\n"
++"    o_col = col;\n"
++"}\n";
++
++/* DirectDraw's blit (ddraw.c's blit()): each pixel of the destination
++ * rectangle from source pixel (sl + x * sw / dw, st + y * sh / dh), none
++ * outside the source, none whose value in the source's own format is in
++ * the colour key's range. */
++static const char *k_fs_blit =
++"#version 300 es\n"
++"precision highp float;\n"
++"precision highp int;\n"
++"uniform highp sampler2D u_src;\n"
++"uniform ivec4 u_d, u_s;\n"                              /* l, t, w, h */
++"uniform uvec4 u_key;\n"                                 /* keyed, lo, hi */
++"uniform ivec4 u_sh, u_bits;\n"
++"out vec4 o_col;\n"
++"void main() {\n"
++"    int x = int(gl_FragCoord.x) - u_d.x, y = int(gl_FragCoord.y) - u_d.y;\n"
++"    if (x < 0 || y < 0 || x >= u_d.z || y >= u_d.w) discard;\n"
++"    int sx = u_s.x + x * u_s.z / u_d.z, sy = u_s.y + y * u_s.w / u_d.w;\n"
++"    ivec2 sz = textureSize(u_src, 0);\n"
++"    if (sx < 0 || sy < 0 || sx >= sz.x || sy >= sz.y) discard;\n"
++"    vec4 c = texelFetch(u_src, ivec2(sx, sy), 0);\n"
++"    if (u_key.x != 0u) {\n"
++"        uint v = 0u;\n"
++"        for (int i = 0; i < 4; i++)\n"
++"            if (u_bits[i] != 0) v |= uint(clamp(c[i], 0.0, 1.0) * float((1 << u_bits[i]) - 1) + 0.5) << uint(u_sh[i]);\n"
++"        if (v >= u_key.y && v <= u_key.z) discard;\n"
++"    }\n"
++"    o_col = c;\n"
++"}\n";
++
++/* ---- what this side keeps ---- */
++typedef struct { float p[4], dif[4], spec[4], uv[2]; } gv_t;            /* the shaders' vertex */
++/* A surface's pixel format: each channel's shift and width (r, g, b, a). */
++typedef struct { int w, h, pitch, bpp; uint32_t sh[4], bits[4]; } gpk_t;
++
++/* A surface on the GPU: as a render target (colour, in fbo), a z-buffer
++ * (depth), or a texture (tex and its colour key). */
++typedef struct {
++    surf_t *s;
++    GLuint color, fbo;
++    int cw, ch;
++    uint32_t fbo_depth;                  /* the depth_id attached to fbo; 0 none */
++    GLuint depth;
++    int dw, dh;
++    uint32_t depth_id;                   /* a number of its own for each depth renderbuffer made */
++    GLuint tex, key;
++    int tw, th;
++    uint32_t gen;                        /* s->gen when memory and colour last agreed */
++    int stale;                           /* memory has the newer pixels, whatever gen says */
++    int dirty;                           /* the GPU has the newer pixels */
++    uint32_t tex_gen;                    /* the argb cache's gen that tex holds */
++    int depth_new;                       /* depth never cleared yet */
++    uint32_t epoch;                      /* passes begun on it */
++    GLuint pbo;                          /* a download: the colour as it was at pending_epoch... */
++    size_t pbo_cap;
++    GLsync pending;                      /* ...under way while this is set */
++    uint32_t pending_epoch;
++} grec_t;
++
++/* ---- one thread draws ----
++ * A game calls Direct3D and DirectDraw from whichever threads it likes
++ * (Resident Evil 3 draws on one and pumps its messages, where the presenter
++ * is, on another), and an OpenGL ES context is one thread's at a time. So the
++ * renderer has a thread of its own that holds its context, and everything
++ * that issues GL is a job for it, done in the order posted.
++ *
++ * The game's threads, one at a time (g_lock), gather triangles into a batch
++ * and post it without waiting, as they do a clear: a frame's GL calls are
++ * made beside the game, not in it. Everything else first waits for what was
++ * posted (settle), as the software rasteriser's queue is flushed before
++ * DirectDraw touches a surface. The renderer's state then stands still: the
++ * caller reads it, and a job it needs done (pixels into memory, a flip) is
++ * waited for. */
++static double now_ms(void);
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* the callers', one at a time */
++static pthread_t g_gl;
++static int g_gl_on;
++typedef struct { void (*fn)(void *); void *arg; int own; } job_t;
++#define JOBS 256
++static job_t g_q[JOBS];
++static unsigned g_q_posted, g_q_taken, g_q_done;         /* counts, under g_jm */
++static int g_q_asleep, g_q_waiting;
++static pthread_mutex_t g_jm = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_jc = PTHREAD_COND_INITIALIZER, g_jd = PTHREAD_COND_INITIALIZER;
++static unsigned g_njobs, g_waits;                        /* for the statistics */
++static double g_wait_ms;
++static void *gl_main(void *unused) {
++    (void)unused;
++#ifdef __ANDROID__
++    pthread_setname_np(pthread_self(), "d3d-gles");
++#endif
++    pthread_mutex_lock(&g_jm);
++    for (;;) {
++        while (g_q_taken == g_q_posted) {
++            g_q_asleep = 1;
++            pthread_cond_wait(&g_jc, &g_jm);
++            g_q_asleep = 0;
++        }
++        job_t j = g_q[g_q_taken++ % JOBS];
++        pthread_mutex_unlock(&g_jm);
++        j.fn(j.arg);
++        if (j.own) free(j.arg);
++        g_njobs++;
++        pthread_mutex_lock(&g_jm);
++        g_q_done++;
++        if (g_q_waiting) pthread_cond_broadcast(&g_jd);
++    }
++    return NULL;
++}
++/* A job for the drawing thread, after those posted before it. own: arg is freed once it is done. */
++static void post(void (*fn)(void *), void *arg, int own) {
++    pthread_mutex_lock(&g_jm);
++    while (g_q_posted - g_q_done >= JOBS) {
++        g_q_waiting++;
++        pthread_cond_wait(&g_jd, &g_jm);
++        g_q_waiting--;
++    }
++    g_q[g_q_posted++ % JOBS] = (job_t){ fn, arg, own };
++    if (g_q_asleep) pthread_cond_signal(&g_jc);
++    pthread_mutex_unlock(&g_jm);
++}
++/* Until every job posted is done. */
++static void wait_jobs(void) {
++    pthread_mutex_lock(&g_jm);
++    if (g_q_done != g_q_posted) {
++        double t0 = now_ms();
++        g_q_waiting++;
++        while (g_q_done != g_q_posted) pthread_cond_wait(&g_jd, &g_jm);
++        g_q_waiting--;
++        g_waits++, g_wait_ms += now_ms() - t0;
++    }
++    pthread_mutex_unlock(&g_jm);
++}
++static void run(void (*fn)(void *), void *arg) { post(fn, arg, 0); wait_jobs(); }
++
++/* ---- the presenter's hold on a picture ----
++ * The presenter draws a colour texture from a context of its own, on its own
++ * thread, while the game goes on. Until it has asked for all of that
++ * (g_pin_busy), and until what it asked for has been drawn (g_pin_sync),
++ * nothing here changes that texture: unpin() waits, on the drawing thread,
++ * before anything that would. */
++static pthread_mutex_t g_pm = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_pc = PTHREAD_COND_INITIALIZER;
++static GLuint g_pin_tex;
++static int g_pin_busy;
++static GLsync g_pin_sync;
++static void unpin(GLuint color) {
++    pthread_mutex_lock(&g_pm);
++    if (!color || g_pin_tex != color) { pthread_mutex_unlock(&g_pm); return; }
++    while (g_pin_busy) pthread_cond_wait(&g_pc, &g_pm);
++    GLsync f = g_pin_sync;
++    g_pin_sync = NULL, g_pin_tex = 0;
++    pthread_mutex_unlock(&g_pm);
++    if (f) glClientWaitSync(f, 0, 1000000000ull), glDeleteSync(f);
++}
++
++static GLuint g_prog, g_prog_blit, g_vao, g_vbo, g_blank, g_blank_key;
++static GLuint g_prog_show, g_vao_none, g_smp_linear, g_small, g_small_fbo;
++static GLint g_us_rect, g_us_tex;
++#define SMALL_W 24
++#define SMALL_H 15
++static GLint g_u_size, g_u_a, g_u_b, g_u_c, g_u_d, g_u_tf, g_u_fogc;
++static GLint g_ub_size, g_ub_d, g_ub_s, g_ub_key, g_ub_sh, g_ub_bits;
++static uint32_t g_depth_ids;
++
++static surf_t *g_ts, *g_zs;                              /* the pass's target and z-buffer */
++
++static grec_t **g_dirty;
++static int g_ndirty, g_cap_dirty;
++
++/* The batch being gathered: one state, one kind of primitive. */
++#define BATCH_MAX 49152u
++static gv_t *g_verts;
++static uint32_t g_nverts, g_cap_verts;
++static rstate_t g_bst;
++static int g_bkind = -1;                                 /* 0 triangles, 1 lines, 2 points */
++
++static int g_trace = -1, g_stats = -1;
++static int trace(void) { if (g_trace < 0) g_trace = getenv("HLE_GLESTRACE") != NULL; return g_trace; }
++#define T(...) do { if (trace()) fprintf(stderr, "[gles] " __VA_ARGS__); } while (0)
++static struct { unsigned frames, batches, verts, uploads, tex, touches, downs, blits, clears; double up_ms, touch_ms; uint32_t t0; } g_st;
++static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
++/* Milliseconds spent, added up (for whoever measures; never read here):
++ * 0 blits, 1 draws, 2 starting a frame's read, 3 waiting for it, 4 its pixels
++ * into the surface's format, 5 surfaces up, 7 pictures straight to the screen. */
++double hle_d3d_gles_prof[8];
++#define PROF(i, t0) (hle_d3d_gles_prof[i] += now_ms() - (t0))
++
++/* ---- records ---- */
++static grec_t *rec(surf_t *s) {
++    if (!s->gpu) {
++        grec_t *r = (grec_t *)calloc(1, sizeof *r);
++        r->s = s, r->stale = 1;
++        s->gpu = r;
++    }
++    return (grec_t *)s->gpu;
++}
++static void rec_free(grec_t *r) {
++    if (r->pending) glDeleteSync(r->pending);
++    if (r->fbo) glDeleteFramebuffers(1, &r->fbo);
++    if (r->color) unpin(r->color), glDeleteTextures(1, &r->color);
++    if (r->depth) glDeleteRenderbuffers(1, &r->depth);
++    if (r->tex) glDeleteTextures(1, &r->tex);
++    if (r->key) glDeleteTextures(1, &r->key);
++    if (r->pbo) glDeleteBuffers(1, &r->pbo);
++}
++static void add_dirty(grec_t *r) {
++    if (r->dirty) return;
++    r->dirty = 1;
++    if (g_ndirty == g_cap_dirty) {
++        g_cap_dirty = g_cap_dirty ? g_cap_dirty * 2 : 16;
++        g_dirty = (grec_t **)realloc(g_dirty, sizeof *g_dirty * (size_t)g_cap_dirty);
++    }
++    g_dirty[g_ndirty++] = r;
++}
++static void forget_dirty(grec_t *r) {
++    for (int i = 0; i < g_ndirty; i++) if (g_dirty[i] == r) { g_dirty[i] = g_dirty[--g_ndirty]; break; }
++}
++
++/* ---- pixel formats: between a surface's own and RGBA8 ---- */
++/* 0 if the tables cannot carry it (not 16 or 32 bits, or a channel over 8). */
++static int fmt_of(const surf_t *s, gpk_t *k) {
++    if (s->bpp != 16 && s->bpp != 32) return 0;
++    uint32_t m[4] = { s->rmask, s->gmask, s->bmask, s->amask };
++    if (!s->pf_flags && !s->rmask) {
++        if (s->bpp == 16) m[0] = 0xF800, m[1] = 0x07E0, m[2] = 0x001F, m[3] = 0;
++        else m[0] = 0xFF0000, m[1] = 0xFF00, m[2] = 0xFF, m[3] = 0;
++    }
++    memset(k, 0, sizeof *k);
++    k->w = s->w, k->h = s->h, k->pitch = s->pitch, k->bpp = s->bpp;
++    for (int i = 0; i < 4; i++) {
++        uint32_t v = m[i];
++        int sh = 0, n = 0;
++        if (v) { while (!(v & 1u)) v >>= 1, sh++; while (v & 1u) v >>= 1, n++; }
++        if (n > 8) return 0;
++        k->sh[i] = (uint32_t)sh, k->bits[i] = (uint32_t)n;
++    }
++    return 1;
++}
++static int has_alpha(const surf_t *s) { gpk_t k; return fmt_of(s, &k) && k.bits[3]; }
++
++/* A channel of n bits as 8 (v / max, as the shaders read it), and 8 bits as a
++ * channel of n (c * max + 0.5, as they write it): up then down is the same
++ * value, so a surface that goes up and comes down unchanged is unchanged. */
++static uint8_t g_up[9][256], g_down[9][256];
++static void tables(void) {
++    for (uint32_t n = 0; n <= 8; n++) {
++        uint32_t max = n ? (1u << n) - 1 : 0;
++        for (uint32_t v = 0; v < 256; v++) {
++            g_up[n][v] = n ? (uint8_t)(((v & max) * 510u + max) / (2u * max)) : 255;
++            g_down[n][v] = n ? (uint8_t)((v * max * 2u + 255u) / 510u) : 0;
++        }
++    }
++}
++/* A 16-bit format's every value as RGBA8, made once a format. */
++static struct { uint32_t sh[4], bits[4], *t; } g_up16[4];
++static int g_nup16;
++static const uint32_t *up16(const gpk_t *k) {
++    for (int i = 0; i < g_nup16; i++)
++        if (!memcmp(g_up16[i].sh, k->sh, sizeof k->sh) && !memcmp(g_up16[i].bits, k->bits, sizeof k->bits)) return g_up16[i].t;
++    int slot = g_nup16 < 4 ? g_nup16++ : 0;
++    if (!g_up16[slot].t) g_up16[slot].t = (uint32_t *)malloc(65536 * 4);
++    uint32_t *t = g_up16[slot].t;
++    memcpy(g_up16[slot].sh, k->sh, sizeof k->sh), memcpy(g_up16[slot].bits, k->bits, sizeof k->bits);
++    for (uint32_t v = 0; v < 65536; v++) {
++        uint32_t c[4];
++        for (int i = 0; i < 4; i++) c[i] = k->bits[i] ? g_up[k->bits[i]][(v >> k->sh[i]) & ((1u << k->bits[i]) - 1)] : 255;
++        t[v] = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;   /* bytes r, g, b, a */
++    }
++    return t;
++}
++static uint32_t *g_tmp;
++static size_t g_tmp_cap;
++static uint32_t *tmp(size_t n) {
++    if (g_tmp_cap < n) { free(g_tmp); g_tmp = (uint32_t *)malloc(n * 4); g_tmp_cap = g_tmp ? n : 0; }
++    return g_tmp;
++}
++/* The surface's pixels as tight RGBA8 rows. */
++static void to_rgba(const gpk_t *k, const uint8_t *px, uint32_t *out) {
++    if (k->bpp == 16) {
++        const uint32_t *t = up16(k);
++        for (int y = 0; y < k->h; y++) {
++            const uint16_t *p = (const uint16_t *)(px + (size_t)y * (size_t)k->pitch);
++            for (int x = 0; x < k->w; x++) *out++ = t[p[x]];
++        }
++        return;
++    }
++    const uint8_t *u[4];
++    uint32_t m[4];
++    for (int i = 0; i < 4; i++) u[i] = g_up[k->bits[i]], m[i] = k->bits[i] ? (1u << k->bits[i]) - 1 : 0;
++    for (int y = 0; y < k->h; y++) {
++        const uint32_t *p = (const uint32_t *)(px + (size_t)y * (size_t)k->pitch);
++        for (int x = 0; x < k->w; x++) {
++            uint32_t v = p[x];
++            *out++ = (uint32_t)u[0][(v >> k->sh[0]) & m[0]] | (uint32_t)u[1][(v >> k->sh[1]) & m[1]] << 8 |
++                     (uint32_t)u[2][(v >> k->sh[2]) & m[2]] << 16 | (uint32_t)u[3][(v >> k->sh[3]) & m[3]] << 24;
++        }
++    }
++}
++/* Tight RGBA8 rows into a surface's pixels (a channel it has not: 0). */
++static void from_rgba(const gpk_t *k, const uint8_t *in, uint8_t *px) {
++    uint32_t d[4][256];
++    for (int i = 0; i < 4; i++)
++        for (int v = 0; v < 256; v++) d[i][v] = (uint32_t)g_down[k->bits[i]][v] << k->sh[i];
++    for (int y = 0; y < k->h; y++) {
++        uint8_t *row = px + (size_t)y * (size_t)k->pitch;
++        if (k->bpp == 16) {
++            uint16_t *p = (uint16_t *)row;
++            for (int x = 0; x < k->w; x++, in += 4) p[x] = (uint16_t)(d[0][in[0]] | d[1][in[1]] | d[2][in[2]] | d[3][in[3]]);
++        } else {
++            uint32_t *p = (uint32_t *)row;
++            for (int x = 0; x < k->w; x++, in += 4) p[x] = d[0][in[0]] | d[1][in[1]] | d[2][in[2]] | d[3][in[3]];
++        }
++    }
++}
++
++/* ---- textures ---- */
++static GLuint new_tex(GLenum fmt, int w, int h) {
++    GLuint t;
++    glGenTextures(1, &t);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, t);
++    glTexStorage2D(GL_TEXTURE_2D, 1, fmt, w, h);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    return t;
++}
++static void end_pass(void) { g_ts = g_zs = NULL; }
++/* The render target's colour texture, made or remade to its size. */
++static grec_t *target(surf_t *s) {
++    grec_t *r = rec(s);
++    if (!r->color || r->cw != s->w || r->ch != s->h) {
++        end_pass();                                      /* making the framebuffer binds it */
++        if (r->fbo) glDeleteFramebuffers(1, &r->fbo);
++        if (r->color) unpin(r->color), glDeleteTextures(1, &r->color);
++        r->color = new_tex(GL_RGBA8, s->w, s->h);
++        r->cw = s->w, r->ch = s->h;
++        glGenFramebuffers(1, &r->fbo);
++        glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->color, 0);
++        r->fbo_depth = 0;
++        r->stale = 1;
++    }
++    return r;
++}
++static grec_t *zbuffer(surf_t *z) {
++    grec_t *r = rec(z);
++    if (!r->depth || r->dw != z->w || r->dh != z->h) {
++        if (r->depth) glDeleteRenderbuffers(1, &r->depth);
++        glGenRenderbuffers(1, &r->depth);
++        glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, z->w, z->h);
++        r->dw = z->w, r->dh = z->h;
++        r->depth_id = ++g_depth_ids;
++        r->depth_new = 1;
++    }
++    return r;
++}
++/* The pixels in memory up to the GPU. */
++static void upload(grec_t *r) {
++    gpk_t k;
++    unpin(r->color);
++    if (fmt_of(r->s, &k)) {
++        double t0 = now_ms();
++        uint32_t *b = tmp((size_t)k.w * (size_t)k.h);
++        if (b) {
++            to_rgba(&k, r->s->px, b);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, r->color);
++            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, k.w, k.h, GL_RGBA, GL_UNSIGNED_BYTE, b);
++        }
++        g_st.uploads++, g_st.up_ms += now_ms() - t0;
++        PROF(5, t0);
++        T("up %dx%d %d bpp (surface %p)\n", k.w, k.h, k.bpp, (void *)r->s);
++    }
++    r->gen = r->s->gen, r->stale = 0;
++}
++/* A texture's pixels as d3d_raster_prepare left them (argb, keyed). */
++static grec_t *texture(surf_t *s) {
++    grec_t *r = rec(s);
++    if (!s->argb) return NULL;
++    int w = s->argb_w ? s->argb_w : s->w, h = s->argb_h ? s->argb_h : s->h;
++    if (!r->tex || r->tw != w || r->th != h) {
++        if (r->tex) glDeleteTextures(1, &r->tex);
++        if (r->key) glDeleteTextures(1, &r->key);
++        r->tex = new_tex(GL_RGBA8, w, h);
++        /* argb is 0xAARRGGBB: bytes b, g, r, a */
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
++        r->key = new_tex(GL_R8, w, h);
++        r->tw = w, r->th = h;
++        r->tex_gen = 0;
++    }
++    if (r->tex_gen != s->argb_gen || !r->tex_gen) {
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, r->tex);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, s->argb);
++        glBindTexture(GL_TEXTURE_2D, r->key);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, s->keyed);
++        r->tex_gen = s->argb_gen;
++        g_st.tex++;
++    }
++    return r;
++}
++
++/* ---- passes ----
++ * Drawing into t (and z, its z-buffer when the drawing was asked for): its
++ * pixels go up first if memory has newer ones, unless `whole` - all of it is
++ * about to be overwritten. */
++static void begin_pass(surf_t *t, surf_t *z, int whole) {
++    if (g_ts == t && g_zs == z) return;
++    end_pass();
++    grec_t *r = target(t);
++    unpin(r->color);
++    if (whole) r->gen = t->gen, r->stale = 0;
++    else if (!r->dirty && (r->stale || r->gen != t->gen)) upload(r);
++    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
++    grec_t *zr = z ? zbuffer(z) : NULL;
++    uint32_t want = zr ? zr->depth_id : 0;
++    if (r->fbo_depth != want) {
++        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zr ? zr->depth : 0);
++        r->fbo_depth = want;
++    }
++    glViewport(0, 0, t->w, t->h);
++    if (whole) {                                         /* nothing of the old picture is kept: no need to load it */
++        GLenum a = GL_COLOR_ATTACHMENT0;
++        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &a);
++    }
++    if (zr && zr->depth_new) {
++        glDisable(GL_SCISSOR_TEST);
++        glDepthMask(GL_TRUE);
++        glClearDepthf(1.0f);
++        glClear(GL_DEPTH_BUFFER_BIT);
++        zr->depth_new = 0;
++    }
++    r->epoch++;
++    g_ts = t, g_zs = z;
++    add_dirty(r);
++}
++
++/* ---- state ---- */
++static GLenum factor(int f) {
++    switch (f) {
++    case 1: return GL_ZERO;
++    case 3: return GL_SRC_COLOR;
++    case 4: return GL_ONE_MINUS_SRC_COLOR;
++    case 5: return GL_SRC_ALPHA;
++    case 6: return GL_ONE_MINUS_SRC_ALPHA;
++    case 7: return GL_DST_ALPHA;
++    case 8: return GL_ONE_MINUS_DST_ALPHA;
++    case 9: return GL_DST_COLOR;
++    case 10: return GL_ONE_MINUS_DST_COLOR;
++    case 11: return GL_SRC_ALPHA_SATURATE;
++    default: return GL_ONE;
++    }
++}
++
++/* ---- vertices ---- */
++static gv_t *vspace(uint32_t n) {
++    if (g_nverts + n > g_cap_verts) {
++        g_cap_verts = g_cap_verts ? g_cap_verts * 2 : 4096;
++        while (g_cap_verts < g_nverts + n) g_cap_verts *= 2;
++        g_verts = (gv_t *)realloc(g_verts, sizeof *g_verts * (size_t)g_cap_verts);
++    }
++    gv_t *p = g_verts + g_nverts;
++    g_nverts += n;
++    return p;
++}
++static void put(gv_t *o, const rvert_t *v, const rvert_t *col) {
++    o->p[0] = v->x, o->p[1] = v->y, o->p[2] = v->z;
++    o->p[3] = v->rhw > 0 && isfinite(v->rhw) ? v->rhw : 1.0f;   /* as the rasteriser takes it */
++    o->dif[0] = col->r, o->dif[1] = col->g, o->dif[2] = col->b, o->dif[3] = col->a;
++    o->spec[0] = col->sr, o->spec[1] = col->sg, o->spec[2] = col->sb, o->spec[3] = v->fog;
++    o->uv[0] = v->u, o->uv[1] = v->v;
++}
++static void draw_verts(GLenum mode, const gv_t *v, uint32_t n) {
++    glBindVertexArray(g_vao);
++    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
++    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof *v * (size_t)n), v, GL_STREAM_DRAW);
++    glDrawArrays(mode, 0, (GLsizei)n);
++}
++
++/* A batch on its way to the drawing thread: its state, the z-buffer its target had then, its vertices. */
++typedef struct { rstate_t st; surf_t *z; int kind; uint32_t n; gv_t v[]; } qbatch_t;
++static void j_batch(void *arg) {
++    const qbatch_t *q = (const qbatch_t *)arg;
++    const rstate_t *st = &q->st;
++    int kind = q->kind;
++    uint32_t count = q->n;
++    surf_t *t = st->target;
++    if (!enter()) return;
++    double t0 = now_ms();
++    grec_t *tr = st->tex ? texture(st->tex) : NULL;
++    begin_pass(t, q->z, 0);
++    glUseProgram(g_prog);
++    glUniform2f(g_u_size, (float)t->w, (float)t->h);
++    int zon = st->zenable && q->z, zf = st->zfunc >= 1 && st->zfunc <= 8 ? st->zfunc : 8;
++    if (zon) {
++        glEnable(GL_DEPTH_TEST);
++        glDepthFunc((GLenum)(GL_NEVER + zf - 1));        /* D3DCMP_NEVER..ALWAYS are GL's, in order */
++        glDepthMask(st->zwrite != 0);
++    } else {
++        glDisable(GL_DEPTH_TEST);
++    }
++    if (st->blend) {
++        GLenum s = factor(st->srcblend), d = factor(st->dstblend);
++        if (st->srcblend == 12) s = GL_SRC_ALPHA, d = GL_ONE_MINUS_SRC_ALPHA;           /* BOTHSRCALPHA */
++        if (st->srcblend == 13) s = GL_ONE_MINUS_SRC_ALPHA, d = GL_SRC_ALPHA;           /* BOTHINVSRCALPHA */
++        glEnable(GL_BLEND);
++        glBlendFunc(s, d);
++    } else {
++        glDisable(GL_BLEND);
++    }
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, has_alpha(t));
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(st->clip_l, st->clip_t, st->clip_r - st->clip_l, st->clip_b - st->clip_t);
++    glUniform4i(g_u_a, tr != NULL, st->colorkey, st->bilinear, st->wrap_u);
++    glUniform4i(g_u_b, st->wrap_v, st->colorop, st->colorarg1, st->colorarg2);
++    glUniform4i(g_u_c, st->alphaop, st->alphaarg1, st->alphaarg2, st->alphatest);
++    glUniform4i(g_u_d, st->alphafunc, st->specular, st->fog, zon);
++    glUniform4fv(g_u_tf, 1, st->tfactor);
++    glUniform4f(g_u_fogc, st->fog_r, st->fog_g, st->fog_b, st->alpharef);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, tr ? tr->key : g_blank_key);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, tr ? tr->tex : g_blank);
++    draw_verts(kind == 0 ? GL_TRIANGLES : kind == 1 ? GL_LINES : GL_POINTS, q->v, count);
++    g_st.batches++, g_st.verts += count;
++    PROF(1, t0);
++}
++/* The caller's side, under g_lock: the batch gathered so far, posted. */
++static void cflush(void) {
++    if (g_bkind >= 0 && g_nverts) {
++        qbatch_t *q = (qbatch_t *)malloc(sizeof *q + sizeof(gv_t) * (size_t)g_nverts);
++        if (q) {
++            q->st = g_bst, q->z = g_bst.target->zbuf, q->kind = g_bkind, q->n = g_nverts;
++            memcpy(q->v, g_verts, sizeof(gv_t) * (size_t)g_nverts);
++            post(j_batch, q, 1);
++        }
++    }
++    g_bkind = -1, g_nverts = 0;
++}
++/* ...and everything posted done: the renderer's state stands still until this caller posts again. */
++static void settle(void) { cflush(); wait_jobs(); }
++/* Room for n more vertices of a kind in the batch, which st may end. */
++static gv_t *batch(const rstate_t *st, int kind, uint32_t n) {
++    if (g_bkind != kind || g_nverts + n > BATCH_MAX || memcmp(&g_bst, st, sizeof *st)) cflush();
++    if (g_bkind < 0) g_bst = *st, g_bkind = kind, g_nverts = 0;
++    return vspace(n);
++}
++
++/* ---- the renderer ---- */
++static void m_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
++    if (!st->target) return;
++    float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
++    if (area == 0 || !isfinite(area)) return;
++    /* Screen y runs down: a clockwise triangle has a positive area here. */
++    if (st->cull == 2 && area > 0) return;
++    if (st->cull == 3 && area < 0) return;
++    gv_t *o = batch(st, 0, 3);
++    put(&o[0], a, a), put(&o[1], b, st->flat ? a : b), put(&o[2], c, st->flat ? a : c);
++}
++static void m_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
++    if (!st->target) return;
++    if (a == b || (a->x == b->x && a->y == b->y)) {
++        gv_t *o = batch(st, 2, 1);
++        put(&o[0], a, a);
++    } else {
++        gv_t *o = batch(st, 1, 2);
++        put(&o[0], a, a), put(&o[1], b, b);
++    }
++}
++typedef struct { surf_t *t, *zb; int l, tp, r, b; uint32_t flags, argb; float z; } a_clear;
++static void j_clear(void *v) {
++    const a_clear *a = (const a_clear *)v;
++    surf_t *t = a->t;
++    int l = a->l, tp = a->tp, r = a->r, b = a->b;
++    uint32_t flags = a->flags, argb = a->argb;
++    float z = a->z;
++    int depth = a->zb != NULL, colour = (flags & 1) != 0;
++    if ((flags & 2) && !depth && !colour) return;
++    if (!enter()) return;
++    begin_pass(t, a->zb, colour && l == 0 && tp == 0 && r == t->w && b == t->h);
++    GLbitfield bits = 0;
++    if (colour) {                                        /* all four: a target with no alpha keeps 1 */
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glClearColor((float)((argb >> 16) & 0xFF) / 255.f, (float)((argb >> 8) & 0xFF) / 255.f, (float)(argb & 0xFF) / 255.f,
++                     has_alpha(t) ? (float)(argb >> 24) / 255.f : 1.f);
++        bits |= GL_COLOR_BUFFER_BIT;
++    }
++    if ((flags & 2) && depth) {                          /* in 65535ths, as the rasteriser's */
++        float zz = z < 0 ? 0 : z > 1 ? 1 : z;
++        glDepthMask(GL_TRUE);
++        glClearDepthf(floorf(zz * 65535.f) / 65535.f);
++        bits |= GL_DEPTH_BUFFER_BIT;
++    }
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(l, tp, r - l, b - tp);
++    glClear(bits);
++    g_st.clears++;
++}
++
++/* ---- down to memory ----
++ * A download reads the colour into the record's pixel buffer; when it is
++ * done the buffer goes to the pixels in memory, and the record is clean
++ * unless a pass began on it since. */
++static void read_into(GLuint fbo, GLuint *pbo, size_t *cap, int w, int h) {
++    size_t n = (size_t)w * (size_t)h * 4;
++    if (!*pbo) glGenBuffers(1, pbo);
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, *pbo);
++    if (*cap < n) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)n, NULL, GL_STREAM_READ), *cap = n;
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
++    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++}
++static void start_download(grec_t *r) {
++    gpk_t k;
++    if (r->pending || !r->fbo || !fmt_of(r->s, &k)) return;
++    end_pass();
++    read_into(r->fbo, &r->pbo, &r->pbo_cap, k.w, k.h);
++    r->pending = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    r->pending_epoch = r->epoch;
++    glFlush();
++    g_st.downs++;
++}
++/* Waits for it if it is not there yet. */
++static void finish_download(grec_t *r) {
++    gpk_t k;
++    glDeleteSync(r->pending);
++    r->pending = NULL;
++    if (fmt_of(r->s, &k)) {
++        glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
++        const uint8_t *p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)((size_t)k.w * (size_t)k.h * 4), GL_MAP_READ_BIT);
++        if (p) from_rgba(&k, p, r->s->px);
++        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++    }
++    if (r->pending_epoch == r->epoch) r->dirty = 0, forget_dirty(r);
++    T("down %dx%d (surface %p)\n", r->s->w, r->s->h, (void *)r->s);
++    hle_dd_mark(r->s);                                   /* the presenter may show it, with its own context */
++    r->gen = r->s->gen, r->stale = 0;
++}
++static int done(GLsync s) { return glClientWaitSync(s, 0, 0) != GL_TIMEOUT_EXPIRED; }
++/* One surface's pixels into memory, now: DirectDraw is about to touch it. */
++static void m_touch(surf_t *s) {
++    grec_t *r = (grec_t *)s->gpu;
++    if (!r || !r->dirty) return;
++    if (!enter()) return;
++    double t0 = now_ms();
++    if (r->pending && r->pending_epoch != r->epoch) {    /* an older picture first */
++        finish_download(r);
++        if (!enter()) return;
++    }
++    if (!r->pending) start_download(r);
++    if (r->pending) finish_download(r);
++    else r->dirty = 0, forget_dirty(r);                  /* a format the tables cannot carry: as it is */
++    g_st.touches++, g_st.touch_ms += now_ms() - t0;
++}
++/* Every surface the GPU holds newer pixels of, into memory. */
++static void m_sync(void) {
++    end_pass();
++    if (!g_ndirty || !enter()) return;
++    for (int i = 0; i < g_ndirty; i++)
++        if (g_dirty[i]->pending && g_dirty[i]->pending_epoch != g_dirty[i]->epoch) {
++            finish_download(g_dirty[i--]);               /* it may have left the list */
++            if (!enter()) return;
++        }
++    for (int i = 0; i < g_ndirty; i++) start_download(g_dirty[i]);
++    while (g_ndirty) {
++        grec_t *r = g_dirty[0];
++        if (r->pending) { finish_download(r); if (!enter()) return; }
++        else r->dirty = 0, forget_dirty(r);
++    }
++}
++
++/* ---- what the presenter shows ----
++ * Each flip starts the new front's picture down into one of three pixel
++ * buffers, and the presenter shows the one the flip before started, which is
++ * there by then: every frame shown once, in step with the flips, and the
++ * game never waits for the GPU. With none on its way (the first flip, or one
++ * after a flip of pixels from memory), the flip waits for its own. The front
++ * stays newer on the GPU than in memory until DirectDraw touches it. */
++#define RING 3
++static struct {
++    GLuint pbo;
++    size_t cap;
++    GLsync sync;                         /* set while the picture is still in the pixel buffer */
++    gpk_t k;
++    uint8_t *px;                         /* ...and after that here, in the surface's own format */
++    size_t px_cap;
++} g_ring[RING];
++static int g_show = -1, g_coming = -1;                   /* ring entries: shown, on its way */
++static int g_show_new;                                   /* not yet seen by the presenter */
++static uint32_t g_show_gen, g_flip_ms;
++static surf_t *g_show_s;                                 /* the primary they are of */
++static void show_none(void) { g_show = g_coming = -1, g_show_s = NULL; }
++/* 1: a flip waits for its own picture, so the presenter shows the frame just
++ * drawn and not the one before it: a frame less of delay, for the time the
++ * GPU takes to draw it (HLE_GLESWAIT=0 or 1; hle_d3d_gles_wait). */
++int hle_d3d_gles_wait = 1;
++/* A ring entry's picture into memory (waits for it). */
++static void ring_fetch(int i) {
++    if (!g_ring[i].sync) return;
++    const gpk_t *k = &g_ring[i].k;
++    size_t n = (size_t)k->pitch * (size_t)k->h;
++    if (g_ring[i].px_cap < n) { free(g_ring[i].px); g_ring[i].px = (uint8_t *)calloc(1, n); g_ring[i].px_cap = n; }
++    double t0 = now_ms();
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_ring[i].pbo);
++    const uint8_t *p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)((size_t)k->w * (size_t)k->h * 4), GL_MAP_READ_BIT);
++    PROF(3, t0);
++    t0 = now_ms();
++    if (p) from_rgba(k, p, g_ring[i].px);
++    PROF(4, t0);
++    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++    glDeleteSync(g_ring[i].sync);
++    g_ring[i].sync = NULL;
++}
++/* The frame to show for the primary, or NULL for its own pixels. Also
++ * finishes downloads that are done, waiting for none. */
++static const uint8_t *m_frame(surf_t *p) {
++    static int busy;
++    if (busy) return NULL;
++    busy = 1;
++    for (int i = 0; i < g_ndirty; i++) {
++        grec_t *r = g_dirty[i];
++        if (!r->pending) continue;
++        if (!enter()) break;
++        if (done(r->pending)) {
++            finish_download(r);
++            i = -1;                                      /* the list may have changed */
++        }
++    }
++    busy = 0;
++    if (g_show < 0 || p != g_show_s) return NULL;
++    if (g_show_new) g_show_new = 0, g_show_gen = p->gen;  /* the flip's own mark: from here, any other is a change */
++    else if (p->gen != g_show_gen) { show_none(); return NULL; }   /* written since, in memory */
++    /* The game has stopped flipping: its last frame, once it is down. */
++    if (g_coming >= 0 && g_coming != g_show && hle_ticks_ms() - g_flip_ms > 100 && enter() &&
++        (!g_ring[g_coming].sync || done(g_ring[g_coming].sync))) {
++        ring_fetch(g_coming);
++        g_show = g_coming;
++    }
++    return g_ring[g_show].px;
++}
++static void show_flip(grec_t *r) {
++    gpk_t k;
++    if (!r->fbo || !fmt_of(r->s, &k)) { show_none(); return; }
++    if (g_coming >= 0) {
++        ring_fetch(g_coming);                            /* started a frame ago: done by now */
++        g_show = g_coming, g_show_s = r->s;
++    }
++    g_show_new = 1;                                      /* this flip's mark is not a change */
++    int i = 0;
++    while (i == g_show) i++;
++    end_pass();
++    double t0 = now_ms();
++    if (g_ring[i].sync) glDeleteSync(g_ring[i].sync);
++    read_into(r->fbo, &g_ring[i].pbo, &g_ring[i].cap, k.w, k.h);
++    g_ring[i].sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    g_ring[i].k = k;
++    glFlush();
++    PROF(2, t0);
++    g_flip_ms = hle_ticks_ms();
++    if (hle_d3d_gles_wait || g_show < 0 || g_show_s != r->s) {   /* or nothing to show yet (memory's pixels are older): this one, now */
++        ring_fetch(i);
++        g_show = i, g_show_s = r->s, g_coming = -1;
++        return;
++    }
++    g_coming = i;
++}
++/* ---- straight to the screen ----
++ * Bringing a frame down to memory costs more than drawing it (on a Mali-G57,
++ * 8 ms of every frame at 640x480, with nothing drawn at all). A presenter
++ * that draws with OpenGL ES can have the picture where it is instead: with
++ * hle_d3d_gles_direct set, a flip starts no read, and the presenter calls
++ * hle_d3d_gles_present before it looks at the pixels in memory. */
++int hle_d3d_gles_direct;
++/* The presenter draws in a context of its own (the window is its thread's),
++ * which shares this one's objects. It is handed the colour texture, held for
++ * it (unpin), and a sync object that says when everything drawn so far is on
++ * that texture. */
++int (*hle_d3d_gles_present_enter)(void);
++typedef struct { surf_t *p; GLuint tex; GLsync done; int ok; } a_ready;
++static void j_ready(void *v) {
++    a_ready *a = (a_ready *)v;
++    grec_t *r = (grec_t *)a->p->gpu;
++    if (!r || !r->dirty || !r->color || !enter()) return;
++    end_pass();                                          /* the next pass on it asks unpin first */
++    pthread_mutex_lock(&g_pm);
++    GLsync old = g_pin_sync;
++    g_pin_sync = NULL, g_pin_tex = r->color, g_pin_busy = 1;
++    pthread_mutex_unlock(&g_pm);
++    if (old) glClientWaitSync(old, 0, 1000000000ull), glDeleteSync(old);   /* the picture shown before: drawn from by now */
++    a->tex = r->color;
++    a->done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    glFlush();
++    a->ok = 1;
++}
++int hle_d3d_gles_present(surf_t *p, int x, int y, int w, int h, int out_w, int out_h, int smooth, int bars) {
++    if (!p || !g_gl_on || !g_prog_show || w <= 0 || h <= 0 || out_w <= 0 || out_h <= 0) return 0;
++    a_ready a = { p, 0, NULL, 0 };
++    pthread_mutex_lock(&g_lock);
++    settle();
++    grec_t *r = (grec_t *)p->gpu;
++    if (r && r->dirty && r->color) run(j_ready, &a);
++    pthread_mutex_unlock(&g_lock);
++    if (!a.ok) return 0;
++    /* From here in the presenter's context, the game free to go on. Vertex
++     * arrays and framebuffers are a context's own; the rest is shared. */
++    int ok = !hle_d3d_gles_present_enter || hle_d3d_gles_present_enter() == 0;
++    GLsync shown = NULL;
++    if (ok) {
++        double t0 = now_ms();
++        glWaitSync(a.done, 0, GL_TIMEOUT_IGNORED);       /* the GL server waits for the frame, not this thread */
++        glDeleteSync(a.done);
++        glDisable(GL_SCISSOR_TEST);
++        glDisable(GL_DEPTH_TEST);
++        glDisable(GL_BLEND);
++        glDisable(GL_DITHER);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glUseProgram(g_prog_show);
++        if (!g_vao_none) glGenVertexArrays(1, &g_vao_none);
++        glBindVertexArray(g_vao_none);
++        glActiveTexture(GL_TEXTURE0);
++        bars = bars && (x > 0 || y > 0 || x + w < out_w || y + h < out_h);
++        if (bars) {                                      /* the picture, tiny (row 0 its top row, as every texture here) */
++            if (!g_small) {
++                g_small = new_tex(GL_RGBA8, SMALL_W, SMALL_H);
++                glGenFramebuffers(1, &g_small_fbo);
++                glBindFramebuffer(GL_FRAMEBUFFER, g_small_fbo);
++                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_small, 0);
++            }
++            glBindFramebuffer(GL_FRAMEBUFFER, g_small_fbo);
++            glViewport(0, 0, SMALL_W, SMALL_H);
++            glUniform4f(g_us_rect, -1.f, -1.f, 1.f, 1.f);
++            glUniform4f(g_us_tex, (float)p->w, (float)p->h, 1.f, 1.f);
++            glBindTexture(GL_TEXTURE_2D, a.tex);
++            glBindSampler(0, g_smp_linear);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glViewport(0, 0, out_w, out_h);
++        if (bars) {                                      /* ...then over the whole screen, dark */
++            glUniform4f(g_us_rect, -1.f, 1.f, 1.f, -1.f);
++            glUniform4f(g_us_tex, (float)SMALL_W, (float)SMALL_H, 1.f, 90.f / 255.f);
++            glBindTexture(GL_TEXTURE_2D, g_small);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        } else {
++            glClearColor(0, 0, 0, 1);                    /* black beside it; and nothing of the screen's old frame is loaded */
++            glClear(GL_COLOR_BUFFER_BIT);
++        }
++        glUniform4f(g_us_rect, 2.f * (float)x / (float)out_w - 1.f, 1.f - 2.f * (float)y / (float)out_h,
++                    2.f * (float)(x + w) / (float)out_w - 1.f, 1.f - 2.f * (float)(y + h) / (float)out_h);
++        glUniform4f(g_us_tex, (float)p->w, (float)p->h, smooth > 1 ? (float)smooth : 1.f, 1.f);
++        glBindTexture(GL_TEXTURE_2D, a.tex);             /* bound anew: what the other context drew is seen */
++        glBindSampler(0, smooth ? g_smp_linear : 0);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glBindSampler(0, 0);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        shown = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++        glFlush();
++        PROF(7, t0);
++    }
++    pthread_mutex_lock(&g_pm);                           /* the texture is the game's again, once that is drawn */
++    g_pin_sync = shown, g_pin_busy = 0;
++    pthread_cond_broadcast(&g_pc);
++    pthread_mutex_unlock(&g_pm);
++    return ok;
++}
++static void m_end_scene(surf_t *t) {
++    grec_t *r = t ? (grec_t *)t->gpu : NULL;
++    /* drawn straight to the screen: show it */
++    if (t && t->primary && r && r->dirty && !hle_d3d_gles_direct && enter()) start_download(r);
++}
++
++/* ---- DirectDraw's side ---- */
++static void m_free(surf_t *s) {
++    if (s == g_show_s) show_none();
++    grec_t *r = (grec_t *)s->gpu;
++    if (!r) return;
++    forget_dirty(r);
++    s->gpu = NULL;
++    if (g_ts == s || g_zs == s) end_pass();
++    if (enter()) rec_free(r);
++    free(r);
++}
++static void stats(void) {
++    if (g_stats < 0) g_stats = getenv("HLE_GLESSTATS") != NULL;
++    if (!g_stats) return;
++    uint32_t now = hle_ticks_ms();
++    g_st.frames++;
++    if (!g_st.t0) { g_st.t0 = now; return; }
++    if (now - g_st.t0 < 5000) return;
++    double f = g_st.frames;
++    pthread_mutex_lock(&g_jm);
++    unsigned waits = g_waits;
++    double wait_ms = g_wait_ms;
++    g_waits = 0, g_wait_ms = 0;
++    pthread_mutex_unlock(&g_jm);
++    fprintf(stderr, "[gles] %.1f flips/s; a frame: %.1f draws, %.0f vertices, %.2f clears, %.2f blits, %.2f textures up; "
++            "%.2f surfaces up (%.2f ms), %.2f waited for down (%.2f ms), %.2f downloads; "
++            "%.1f jobs, of which the callers waited for %.1f (%.2f ms)\n",
++            f * 1000.0 / (now - g_st.t0), g_st.batches / f, g_st.verts / f, g_st.clears / f, g_st.blits / f, g_st.tex / f,
++            g_st.uploads / f, g_st.up_ms / f, g_st.touches / f, g_st.touch_ms / f, g_st.downs / f, g_njobs / f, waits / f, wait_ms / f);
++    memset(&g_st, 0, sizeof g_st);
++    g_st.t0 = now, g_njobs = 0;
++}
++/* The pixels changed places: the records follow them, each still as far
++ * ahead of or behind its pixels as it was. The new front's picture starts
++ * down for the presenter. */
++static void m_flip(surf_t *front, surf_t *back) {
++    grec_t *f = (grec_t *)front->gpu, *b = (grec_t *)back->gpu;
++    int f_ok = f && !f->stale && f->gen == front->gen, b_ok = b && !b->stale && b->gen == back->gen;
++    end_pass();
++    front->gpu = b, back->gpu = f;
++    /* Newer on the GPU is never also newer in memory. Flip marks the front
++     * (gen + 1) after this. */
++    if (b) b->s = front, b->gen = front->gen + 1, b->stale = !b_ok && !b->dirty;
++    if (f) f->s = back, f->gen = back->gen, f->stale = !f_ok && !f->dirty;
++    if (b && b->dirty && !hle_d3d_gles_direct && enter()) show_flip(b);
++    else show_none();
++    if (b && b->dirty && hle_d3d_gles_direct && enter()) glFlush();   /* the frame on its way to the GPU now, not at the presenter's turn */
++    stats();
++}
++/* A blit on the GPU, when either end has newer pixels there: the
++ * destination becomes the GPU's. Not for a surface onto itself, nor
++ * between formats the tables cannot carry. */
++static int m_blit(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, int st, int sr, int sb,
++                  int keyed, uint32_t klo, uint32_t khi) {
++    grec_t *rd = (grec_t *)d->gpu, *rs = (grec_t *)s->gpu;
++    gpk_t kd, ks;
++    if (s == d || !((rd && rd->dirty) || (rs && rs->dirty))) return 0;
++    if (!fmt_of(d, &kd) || !fmt_of(s, &ks) || d->bpp != s->bpp) return 0;
++    if (dr - dl <= 0 || db - dt <= 0 || sr - sl <= 0 || sb - st <= 0) return 1;
++    if (!enter()) return 0;
++    if (!(rs && rs->dirty)) {                            /* the source's pixels up, if they are not there */
++        end_pass();
++        rs = target(s);
++        if (rs->stale || rs->gen != s->gen) upload(rs);
++    }
++    /* An empty destination is no pass at all: nothing changes. */
++    if (dl > d->w || dt > d->h || dr < 0 || db < 0) return 1;
++    int l = dl < 0 ? 0 : dl, t = dt < 0 ? 0 : dt, r = dr > d->w ? d->w : dr, b = db > d->h ? d->h : db;
++    if (l >= r || t >= b) return 1;
++    /* All of the destination from inside the source, with no key: none of its old pixels are kept. */
++    int whole = !keyed && dl <= 0 && dt <= 0 && dr >= d->w && db >= d->h && sl >= 0 && st >= 0 && sr <= s->w && sb <= s->h;
++    double t0 = now_ms();
++    begin_pass(d, d->zbuf, whole);
++    glUseProgram(g_prog_blit);
++    glUniform2f(g_ub_size, (float)d->w, (float)d->h);
++    glDisable(GL_DEPTH_TEST);
++    glDisable(GL_BLEND);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, has_alpha(d));
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(l, t, r - l, b - t);
++    glUniform4i(g_ub_d, dl, dt, dr - dl, db - dt);
++    glUniform4i(g_ub_s, sl, st, sr - sl, sb - st);
++    glUniform4ui(g_ub_key, (GLuint)keyed, klo, khi, 0);
++    glUniform4i(g_ub_sh, (GLint)ks.sh[0], (GLint)ks.sh[1], (GLint)ks.sh[2], (GLint)ks.sh[3]);
++    glUniform4i(g_ub_bits, (GLint)ks.bits[0], (GLint)ks.bits[1], (GLint)ks.bits[2], (GLint)ks.bits[3]);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, rs->color);
++    rvert_t v[4];
++    memset(v, 0, sizeof v);
++    float xs[4] = { (float)l, (float)r, (float)l, (float)r }, ys[4] = { (float)t, (float)t, (float)b, (float)b };
++    for (int i = 0; i < 4; i++) v[i].x = xs[i], v[i].y = ys[i], v[i].rhw = 1;
++    gv_t o[6];
++    put(&o[0], &v[0], &v[0]), put(&o[1], &v[1], &v[1]), put(&o[2], &v[2], &v[2]);
++    put(&o[3], &v[1], &v[1]), put(&o[4], &v[3], &v[3]), put(&o[5], &v[2], &v[2]);
++    draw_verts(GL_TRIANGLES, o, 6);
++    g_st.blits++;
++    PROF(0, t0);
++    return 1;
++}
++
++/* ---- what the game's threads call ----
++ * Triangles, a clear and the end of a scene are posted and not waited for.
++ * The rest settles first, reads the renderer's state where it stands, and has
++ * done on the drawing thread, waiting, only what needs GL. */
++static void x_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
++    pthread_mutex_lock(&g_lock);
++    m_triangle(st, a, b, c);
++    pthread_mutex_unlock(&g_lock);
++}
++static void x_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
++    pthread_mutex_lock(&g_lock);
++    m_line(st, a, b);
++    pthread_mutex_unlock(&g_lock);
++}
++/* After the triangles gathered before it: in submission order with them, as
++ * d3d_raster.c's clear follows its queue. */
++static void x_clear(surf_t *t, int l, int tp, int r, int b, uint32_t flags, uint32_t argb, float z) {
++    if (!t || !flags) return;
++    a_clear *a = (a_clear *)malloc(sizeof *a);
++    if (!a) return;
++    *a = (a_clear){ t, t->zbuf, l, tp, r, b, flags, argb, z };
++    pthread_mutex_lock(&g_lock);
++    cflush();
++    post(j_clear, a, 1);
++    pthread_mutex_unlock(&g_lock);
++}
++static void j_end_scene(void *v) { m_end_scene((surf_t *)v); }
++static void x_end_scene(surf_t *t) {
++    pthread_mutex_lock(&g_lock);
++    cflush();
++    if (t && t->primary && !hle_d3d_gles_direct) post(j_end_scene, t, 0);
++    pthread_mutex_unlock(&g_lock);
++}
++static void j_sync(void *v) { (void)v; m_sync(); }
++static void x_sync(void) {
++    pthread_mutex_lock(&g_lock);
++    settle();
++    if (g_ndirty) run(j_sync, NULL);
++    pthread_mutex_unlock(&g_lock);
++}
++/* DirectDraw is about to work on some surface (hle_dd_access_hook): what was posted may draw on it or with it. */
++static void x_access(void) {
++    pthread_mutex_lock(&g_lock);
++    settle();
++    pthread_mutex_unlock(&g_lock);
++}
++static void j_touch(void *v) { m_touch((surf_t *)v); }
++static void x_touch(surf_t *s) {
++    pthread_mutex_lock(&g_lock);
++    settle();
++    grec_t *r = (grec_t *)s->gpu;
++    if (r && r->dirty) run(j_touch, s);
++    pthread_mutex_unlock(&g_lock);
++}
++static void j_free(void *v) { m_free((surf_t *)v); }
++static void x_free(surf_t *s) {
++    pthread_mutex_lock(&g_lock);
++    settle();
++    if (s->gpu || s == g_show_s) run(j_free, s);
++    pthread_mutex_unlock(&g_lock);
++}
++typedef struct { surf_t *f, *b; } a_flip;
++static void j_flip(void *v) { a_flip *a = (a_flip *)v; m_flip(a->f, a->b); }
++static void x_flip(surf_t *front, surf_t *back) {
++    a_flip a = { front, back };
++    pthread_mutex_lock(&g_lock);
++    settle();
++    run(j_flip, &a);
++    pthread_mutex_unlock(&g_lock);
++}
++typedef struct { surf_t *d; int dl, dt, dr, db; surf_t *s; int sl, st, sr, sb, keyed; uint32_t klo, khi; int ret; } a_blit;
++static void j_blit(void *v) {
++    a_blit *a = (a_blit *)v;
++    a->ret = m_blit(a->d, a->dl, a->dt, a->dr, a->db, a->s, a->sl, a->st, a->sr, a->sb, a->keyed, a->klo, a->khi);
++}
++static int x_blit(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, int st, int sr, int sb,
++                  int keyed, uint32_t klo, uint32_t khi) {
++    a_blit a = { d, dl, dt, dr, db, s, sl, st, sr, sb, keyed, klo, khi, 0 };
++    pthread_mutex_lock(&g_lock);
++    settle();
++    grec_t *rd = (grec_t *)d->gpu, *rs = (grec_t *)s->gpu;
++    if (s != d && ((rd && rd->dirty) || (rs && rs->dirty))) run(j_blit, &a);
++    pthread_mutex_unlock(&g_lock);
++    return a.ret;
++}
++typedef struct { surf_t *p; const uint8_t *px; } a_frame;
++static void j_frame(void *v) { a_frame *a = (a_frame *)v; a->px = m_frame(a->p); }
++static const uint8_t *x_frame(surf_t *p) {
++    if (hle_d3d_gles_direct) return NULL;                /* the presenter asks hle_d3d_gles_present instead */
++    a_frame a = { p, NULL };
++    pthread_mutex_lock(&g_lock);
++    settle();
++    run(j_frame, &a);
++    pthread_mutex_unlock(&g_lock);
++    return a.px;
++}
++/* For a test or a measurement: the drawing context's pending OpenGL error
++ * (0: none), and everything asked of the GPU so far drawn. */
++static void j_error(void *v) { *(unsigned *)v = enter() ? (unsigned)glGetError() : 0; }
++unsigned hle_d3d_gles_error(void) {
++    unsigned e = 0;
++    if (!g_gl_on) return 0;
++    pthread_mutex_lock(&g_lock);
++    settle();
++    run(j_error, &e);
++    pthread_mutex_unlock(&g_lock);
++    return e;
++}
++static void j_finish(void *v) { (void)v; if (enter()) glFinish(); }
++void hle_d3d_gles_finish(void) {
++    if (!g_gl_on) return;
++    pthread_mutex_lock(&g_lock);
++    settle();
++    run(j_finish, NULL);
++    pthread_mutex_unlock(&g_lock);
++}
++
++static const d3d_gpu_t g_gles = { "gles", x_triangle, x_line, x_clear, x_end_scene, x_sync };
++
++/* The picture over u_rect of the screen (left, top, right, bottom, in clip
++ * space): row 0 of the texture is the surface's top row. */
++static const char k_vs_show[] =
++    "#version 300 es\n"
++    "uniform vec4 u_rect;\n"
++    "out vec2 v_uv;\n"
++    "void main() {\n"
++    "    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
++    "    v_uv = c;\n"
++    "    gl_Position = vec4(mix(u_rect.x, u_rect.z, c.x), mix(u_rect.y, u_rect.w, c.y), 0.0, 1.0);\n"
++    "}\n";
++/* u_tex: the texture's size, k, and a gain. With a linear sampler, k is how
++ * many times each texel is repeated before the smoothing (1: plain bilinear;
++ * 2, 3: sharp texels with soft edges, as a nearest k-times picture scaled
++ * smoothly would be); with a nearest sampler it changes nothing. */
++static const char k_fs_show[] =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "uniform sampler2D u_src;\n"
++    "uniform vec4 u_tex;\n"
++    "in vec2 v_uv;\n"
++    "out vec4 o_c;\n"
++    "void main() {\n"
++    "    vec2 t = v_uv * u_tex.xy - 0.5;\n"
++    "    vec2 i = floor(t), f = t - i;\n"
++    "    f = clamp((f - 0.5) * u_tex.z + 0.5, 0.0, 1.0);\n"
++    "    o_c = vec4(texture(u_src, (i + f + 0.5) / u_tex.xy).rgb * u_tex.w, 1.0);\n"
++    "}\n";
++
++static GLuint shader(GLenum type, const char *src) {
++    GLuint s = glCreateShader(type);
++    GLint ok = 0;
++    glShaderSource(s, 1, &src, NULL);
++    glCompileShader(s);
++    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        char log[2048] = "";
++        glGetShaderInfoLog(s, sizeof log, NULL, log);
++        fprintf(stderr, "[gles] a %s shader: %s\n", type == GL_VERTEX_SHADER ? "vertex" : "fragment", log);
++        glDeleteShader(s);
++        return 0;
++    }
++    return s;
++}
++static GLuint program(const char *vs, const char *fs) {
++    GLuint v = shader(GL_VERTEX_SHADER, vs), f = shader(GL_FRAGMENT_SHADER, fs);
++    if (!v || !f) return 0;
++    GLuint p = glCreateProgram();
++    GLint ok = 0;
++    glAttachShader(p, v), glAttachShader(p, f);
++    glLinkProgram(p);
++    glDeleteShader(v), glDeleteShader(f);
++    glGetProgramiv(p, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        char log[2048] = "";
++        glGetProgramInfoLog(p, sizeof log, NULL, log);
++        fprintf(stderr, "[gles] linking: %s\n", log);
++        glDeleteProgram(p);
++        return 0;
++    }
++    return p;
++}
++
++static void j_enable(void *v) {
++    int *rc = (int *)v;
++    *rc = -1;
++    if (!enter()) { fprintf(stderr, "[gles] no context: software rendering\n"); return; }
++    const char *ver = (const char *)glGetString(GL_VERSION);
++    g_prog = program(k_vs, k_fs);
++    g_prog_blit = program(k_vs, k_fs_blit);
++    if (!g_prog || !g_prog_blit) { fprintf(stderr, "[gles] the shaders failed (%s): software rendering\n", ver ? ver : "?"); return; }
++    g_u_size = glGetUniformLocation(g_prog, "u_size");
++    g_u_a = glGetUniformLocation(g_prog, "u_a"), g_u_b = glGetUniformLocation(g_prog, "u_b");
++    g_u_c = glGetUniformLocation(g_prog, "u_c"), g_u_d = glGetUniformLocation(g_prog, "u_d");
++    g_u_tf = glGetUniformLocation(g_prog, "u_tf"), g_u_fogc = glGetUniformLocation(g_prog, "u_fogc");
++    glUseProgram(g_prog);
++    glUniform1i(glGetUniformLocation(g_prog, "u_tx"), 0);
++    glUniform1i(glGetUniformLocation(g_prog, "u_kt"), 1);
++    g_ub_size = glGetUniformLocation(g_prog_blit, "u_size");
++    g_ub_d = glGetUniformLocation(g_prog_blit, "u_d"), g_ub_s = glGetUniformLocation(g_prog_blit, "u_s");
++    g_ub_key = glGetUniformLocation(g_prog_blit, "u_key");
++    g_ub_sh = glGetUniformLocation(g_prog_blit, "u_sh"), g_ub_bits = glGetUniformLocation(g_prog_blit, "u_bits");
++    glUseProgram(g_prog_blit);
++    glUniform1i(glGetUniformLocation(g_prog_blit, "u_src"), 0);
++    g_prog_show = program(k_vs_show, k_fs_show);         /* without it, hle_d3d_gles_present says 0 */
++    if (g_prog_show) {
++        g_us_rect = glGetUniformLocation(g_prog_show, "u_rect");
++        g_us_tex = glGetUniformLocation(g_prog_show, "u_tex");
++        glUseProgram(g_prog_show);
++        glUniform1i(glGetUniformLocation(g_prog_show, "u_src"), 0);
++        glGenSamplers(1, &g_smp_linear);                 /* (its vertex array is the presenter's context's: made there) */
++        glSamplerParameteri(g_smp_linear, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glSamplerParameteri(g_smp_linear, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glSamplerParameteri(g_smp_linear, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glSamplerParameteri(g_smp_linear, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++    glGenVertexArrays(1, &g_vao);
++    glBindVertexArray(g_vao);
++    glGenBuffers(1, &g_vbo);
++    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
++    for (GLuint i = 0; i < 4; i++) glEnableVertexAttribArray(i);
++    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(gv_t), (const void *)offsetof(gv_t, p));
++    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(gv_t), (const void *)offsetof(gv_t, dif));
++    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(gv_t), (const void *)offsetof(gv_t, spec));
++    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(gv_t), (const void *)offsetof(gv_t, uv));
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glDisable(GL_DITHER);
++    glDisable(GL_CULL_FACE);
++    glDisable(GL_STENCIL_TEST);
++    uint32_t white = 0xFFFFFFFFu;
++    uint8_t zero = 0;
++    g_blank = new_tex(GL_RGBA8, 1, 1);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &white);
++    g_blank_key = new_tex(GL_R8, 1, 1);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_UNSIGNED_BYTE, &zero);
++    tables();
++    fprintf(stderr, "[gles] drawing on %s (%s), on a thread of its own\n", (const char *)glGetString(GL_RENDERER), ver ? ver : "?");
++    glFinish();                                          /* the programs and textures made: there for a context that shares them */
++    *rc = 0;
++}
++int hle_d3d_gles_enable(void) {
++    int rc = -1;
++    if (!g_gl_on) {
++        if (pthread_create(&g_gl, NULL, gl_main, NULL) != 0) { fprintf(stderr, "[gles] no drawing thread: software rendering\n"); return -1; }
++        g_gl_on = 1;
++    }
++    pthread_mutex_lock(&g_lock);
++    run(j_enable, &rc);
++    pthread_mutex_unlock(&g_lock);
++    if (rc) return -1;
++    hle_dd_access_hook = x_access;
++    hle_dd_free_hook = x_free;
++    hle_dd_flip_hook = x_flip;
++    hle_dd_sync_hook = x_touch;
++    hle_dd_blit_hook = x_blit;
++    hle_dd_frame_hook = x_frame;
++    hle_d3d_gpu = &g_gles;
++    if (trace()) fprintf(stderr, "[gles] HLE_GLESTRACE on\n");
++    const char *wt = getenv("HLE_GLESWAIT");
++    if (wt) hle_d3d_gles_wait = atoi(wt) != 0;
++    return 0;
++}
+diff --git a/runtime/win32hle/d3d_gles.h b/runtime/win32hle/d3d_gles.h
+new file mode 100644
+index 0000000..b28aad5
+--- /dev/null
++++ b/runtime/win32hle/d3d_gles.h
+@@ -0,0 +1,51 @@
++/*
++ * d3d_gles.h - Direct3D's drawing on the GPU through OpenGL ES 3.0 (Android):
++ * the renderer d3d_gpu.h describes, as d3d_metal.m is for macOS.
++ */
++#ifndef WIN32HLE_D3D_GLES_H
++#define WIN32HLE_D3D_GLES_H
++
++/* The renderer has an OpenGL ES 3.0 context of its own, which the host makes,
++ * and a thread of its own that draws with it: the game may call Direct3D and
++ * DirectDraw from any threads. Before its GL calls the renderer asks for the
++ * context to be current on that thread: 0 when it is. (The host makes it
++ * current there with no surface, or with a small one of its own: a window's
++ * surface belongs to the thread that presents.) NULL: nothing to do. */
++extern int (*hle_d3d_gles_enter)(void);
++
++/* Call once, from any thread, with the renderer's context current on none:
++ * 0 and in use, or -1 (the shaders did not build) and the software
++ * rasteriser stays. HLE_GLESTRACE=1 prints what goes between memory and the
++ * GPU; HLE_GLESSTATS=1 a line every five seconds. */
++int hle_d3d_gles_enable(void);
++
++/* 1 (the default): a flip waits for the GPU to finish its frame, and the
++ * presenter shows that frame. 0: the presenter shows the frame before, and
++ * the game never waits (as d3d_metal.m). */
++extern int hle_d3d_gles_wait;
++
++/* For a presenter that draws with OpenGL ES itself. Set hle_d3d_gles_direct
++ * and a flip brings nothing down to memory (what costs most of a frame); the
++ * presenter then calls hle_d3d_gles_present before it looks at the primary's
++ * pixels. 1: the primary's picture was on the GPU and is now drawn into
++ * framebuffer 0, at x, y (from the top left), w by h, of out_w by out_h
++ * (smooth: 0 nearest, 1 bilinear, k > 1 sharp at k times; bars: the picture,
++ * blurred and dark, beside it); the caller swaps. 0: the pixels in memory are
++ * the newest, nothing was drawn.
++ *
++ * The presenter draws on its own thread with a context of its own, which
++ * must share objects with the renderer's (and is not the renderer's).
++ * hle_d3d_gles_present_enter, if set, is called on that thread before the
++ * first GL call, once there is something to draw: 0 when the presenter's
++ * context is current. NULL: it already is. */
++extern int hle_d3d_gles_direct;
++extern int (*hle_d3d_gles_present_enter)(void);
++struct surf;
++int hle_d3d_gles_present(struct surf *primary, int x, int y, int w, int h, int out_w, int out_h, int smooth, int bars);
++
++/* For a test or a measurement: the renderer's context's pending OpenGL error
++ * (0: none); and everything asked of the GPU so far drawn. */
++unsigned hle_d3d_gles_error(void);
++void hle_d3d_gles_finish(void);
++
++#endif
+diff --git a/runtime/win32hle/d3d_gles_selftest.c b/runtime/win32hle/d3d_gles_selftest.c
+new file mode 100644
+index 0000000..a61f7bc
+--- /dev/null
++++ b/runtime/win32hle/d3d_gles_selftest.c
+@@ -0,0 +1,844 @@
++/*
++ * gles_selftest.c - d3d_gles.c against d3d_raster.c, with no game: the same
++ * triangles and states through both, the pictures compared pixel by pixel;
++ * DirectDraw's side of the renderer (blits, flips, what the presenter is
++ * shown); and how long a heavy scene takes each way.
++ *
++ * Runs on the device from a shell (an EGL pbuffer context):
++ *   d3d_gles_selftest [out-dir]  pictures of some cases go to out-dir as .bmp
++ * Built with the NDK, in runtime/win32hle (no game code):
++ *   clang --target=aarch64-linux-android30 -O2 -fno-strict-aliasing -fwrapv -D_GNU_SOURCE
++ *     -DHLE_NO_METAL -I. -I../recomp32 d3d_gles_selftest.c d3d_gles.c d3d_raster.c
++ *     -lEGL -lGLESv3 -lm -o d3d_gles_selftest
++ */
++#include <EGL/egl.h>
++#include <GLES3/gl3.h>
++#include <math.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "win32hle.h"
++#include "d3d_gpu.h"
++#include "d3d_gles.h"
++
++/* ---- what win32hle would give ---- */
++ptrdiff_t g_mem_base;
++void hle_fatal(const char *fmt, ...) {
++    va_list ap;
++    va_start(ap, fmt);
++    vfprintf(stderr, fmt, ap);
++    va_end(ap);
++    fputc('\n', stderr);
++    abort();
++}
++static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
++uint32_t hle_ticks_ms(void) { return (uint32_t)now_ms(); }
++const d3d_gpu_t *hle_d3d_gpu;
++void (*hle_dd_access_hook)(void);
++void (*hle_dd_free_hook)(surf_t *s);
++void (*hle_dd_flip_hook)(surf_t *front, surf_t *back);
++void (*hle_dd_sync_hook)(surf_t *s);
++int (*hle_dd_blit_hook)(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, int st, int sr, int sb,
++                        int keyed, uint32_t klo, uint32_t khi);
++const uint8_t *(*hle_dd_frame_hook)(surf_t *primary);
++void hle_dd_mark(surf_t *s) { s->gen++; }
++
++/* ---- EGL: this thread's context, standing for the presenter's, on a pixel buffer standing for
++ * the window; and the renderer's, which shares its objects and goes to the renderer's own thread ---- */
++#define SCREEN_W 1440                                    /* the K56's panel, the 4:3 of it */
++#define SCREEN_H 1080
++static EGLDisplay g_dpy;
++static EGLSurface g_pb, g_pb1;
++static EGLContext g_ctx, g_ctxd;
++static int egl_init(void) {
++    g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (g_dpy == EGL_NO_DISPLAY || !eglInitialize(g_dpy, NULL, NULL)) { fprintf(stderr, "no EGL display (0x%x)\n", eglGetError()); return -1; }
++    const EGLint ca[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
++                          EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
++    EGLConfig cfg;
++    EGLint n = 0;
++    if (!eglChooseConfig(g_dpy, ca, &cfg, 1, &n) || n < 1) { fprintf(stderr, "no EGL config (0x%x)\n", eglGetError()); return -1; }
++    const EGLint pa[] = { EGL_WIDTH, SCREEN_W, EGL_HEIGHT, SCREEN_H, EGL_NONE };   /* standing for the window */
++    g_pb = eglCreatePbufferSurface(g_dpy, cfg, pa);
++    const EGLint xa[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
++    const EGLint pa1[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
++    g_pb1 = eglCreatePbufferSurface(g_dpy, cfg, pa1);
++    g_ctx = eglCreateContext(g_dpy, cfg, EGL_NO_CONTEXT, xa);
++    g_ctxd = eglCreateContext(g_dpy, cfg, g_ctx, xa);
++    if (g_pb == EGL_NO_SURFACE || g_ctx == EGL_NO_CONTEXT || g_ctxd == EGL_NO_CONTEXT) { fprintf(stderr, "no EGL context (0x%x)\n", eglGetError()); return -1; }
++    if (!eglMakeCurrent(g_dpy, g_pb, g_pb, g_ctx)) { fprintf(stderr, "eglMakeCurrent (0x%x)\n", eglGetError()); return -1; }
++    return 0;
++}
++static int enter_hook(void) {                           /* on the renderer's thread */
++    if (eglGetCurrentContext() == g_ctxd) return 0;
++    if (!getenv("NO_SURFACELESS") && eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctxd)) return 0;
++    return eglMakeCurrent(g_dpy, g_pb1, g_pb1, g_ctxd) ? 0 : -1;
++}
++
++/* ---- surfaces ---- */
++static uint32_t g_rng = 0x1234567u;
++static uint32_t rnd(void) { g_rng ^= g_rng << 13, g_rng ^= g_rng >> 17, g_rng ^= g_rng << 5; return g_rng; }
++static float frnd(float lo, float hi) { return lo + (hi - lo) * (float)(rnd() & 0xFFFFFF) / 16777215.f; }
++
++static surf_t *surf_new(int w, int h, int bpp, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
++    surf_t *s = (surf_t *)calloc(1, sizeof *s);
++    s->w = w, s->h = h, s->bpp = bpp, s->pitch = ((w * (bpp / 8)) + 3) & ~3;
++    s->px = s->own_px = (uint8_t *)calloc(1, (size_t)s->pitch * (size_t)h + 64);
++    s->rmask = r, s->gmask = g, s->bmask = b, s->amask = a;
++    s->pf_flags = 0x40u | (a ? 1u : 0u);                 /* DDPF_RGB, ALPHAPIXELS */
++    s->gen = 1;
++    return s;
++}
++static surf_t *surf_clone(const surf_t *s) {
++    surf_t *c = (surf_t *)malloc(sizeof *c);
++    *c = *s;
++    c->px = c->own_px = (uint8_t *)malloc((size_t)s->pitch * (size_t)s->h + 64);
++    memcpy(c->px, s->px, (size_t)s->pitch * (size_t)s->h);
++    c->gpu = NULL, c->argb = NULL, c->keyed = NULL, c->argb_gen = 0, c->zbuf = NULL;
++    return c;
++}
++static void surf_free(surf_t *s) {
++    if (!s) return;
++    if (hle_dd_free_hook) hle_dd_free_hook(s);
++    free(s->argb), free(s->keyed), free(s->own_px), free(s);
++}
++static uint32_t get_px(const surf_t *s, int x, int y) {
++    const uint8_t *p = s->px + (size_t)y * (size_t)s->pitch;
++    return s->bpp == 16 ? ((const uint16_t *)p)[x] : ((const uint32_t *)p)[x];
++}
++static void put_px(surf_t *s, int x, int y, uint32_t v) {
++    uint8_t *p = s->px + (size_t)y * (size_t)s->pitch;
++    if (s->bpp == 16) ((uint16_t *)p)[x] = (uint16_t)v; else ((uint32_t *)p)[x] = v;
++}
++static uint32_t all_mask(const surf_t *s) { return s->rmask | s->gmask | s->bmask | s->amask; }
++/* kind 0: a soft gradient with a grid (a background); 1: noise; 2: a checker of blocks with some key-coloured ones */
++static void surf_fill(surf_t *s, int kind, uint32_t key) {
++    uint32_t m = all_mask(s);
++    for (int y = 0; y < s->h; y++)
++        for (int x = 0; x < s->w; x++) {
++            uint32_t v;
++            if (kind == 1) v = rnd() & m;
++            else if (kind == 2) {
++                int bx = x / 5, by = y / 3;
++                uint32_t hsh = (uint32_t)(bx * 7919 + by * 104729) * 2654435761u;
++                v = (hsh >> 28) < 5 ? key : (hsh & m) | s->amask;
++                if (((hsh >> 20) & 7) == 0) v &= ~s->amask;      /* some blocks transparent, where there is alpha */
++            } else {
++                float r = (float)x / (float)s->w, g = (float)y / (float)s->h, b = ((x / 16 + y / 16) & 1) ? 0.75f : 0.25f;
++                v = d3d_pack(s, r, g, b, 1.0f);
++            }
++            put_px(s, x, y, v);
++        }
++    hle_dd_mark(s);
++}
++
++/* ---- comparing ---- */
++static int chan_of(uint32_t v, uint32_t m) { if (!m) return 0; int sh = 0; while (!((m >> sh) & 1u)) sh++; return (int)((v & m) >> sh); }
++typedef struct { long touched, diff, big; int max; int fx, fy; } cmp_t;
++/* a against b, and how many pixels of b are not bg's (what the case drew). `big`: off by more than one step of a channel. */
++static cmp_t compare(const surf_t *a, const surf_t *b, const surf_t *bg) {
++    cmp_t c = { 0, 0, 0, 0, -1, -1 };
++    uint32_t m[4] = { a->rmask, a->gmask, a->bmask, a->amask };
++    for (int y = 0; y < a->h; y++)
++        for (int x = 0; x < a->w; x++) {
++            uint32_t va = get_px(a, x, y), vb = get_px(b, x, y);
++            if (bg && vb != get_px(bg, x, y)) c.touched++;
++            if (va == vb) continue;
++            int worst = 0;
++            for (int i = 0; i < 4; i++) { int d = abs(chan_of(va, m[i]) - chan_of(vb, m[i])); if (d > worst) worst = d; }
++            if (!worst) continue;                        /* bits outside the masks */
++            c.diff++;
++            if (worst > 1) { c.big++; if (c.fx < 0) c.fx = x, c.fy = y; }
++            if (worst > c.max) c.max = worst;
++        }
++    return c;
++}
++static const char *g_out;
++static void save_bmp(const char *name, const surf_t *s) {
++    if (!g_out) return;
++    char path[512];
++    snprintf(path, sizeof path, "%s/%s.bmp", g_out, name);
++    FILE *f = fopen(path, "wb");
++    if (!f) return;
++    int row = (s->w * 3 + 3) & ~3, size = 54 + row * s->h;
++    uint8_t h[54] = { 'B', 'M' };
++    h[2] = (uint8_t)size, h[3] = (uint8_t)(size >> 8), h[4] = (uint8_t)(size >> 16), h[5] = (uint8_t)(size >> 24);
++    h[10] = 54, h[14] = 40;
++    h[18] = (uint8_t)s->w, h[19] = (uint8_t)(s->w >> 8), h[22] = (uint8_t)s->h, h[23] = (uint8_t)(s->h >> 8);
++    h[26] = 1, h[28] = 24;
++    fwrite(h, 1, 54, f);
++    uint8_t *line = (uint8_t *)calloc(1, (size_t)row);
++    int rmax = chan_of(s->rmask, s->rmask), gmax = chan_of(s->gmask, s->gmask), bmax = chan_of(s->bmask, s->bmask);
++    for (int y = s->h - 1; y >= 0; y--) {
++        for (int x = 0; x < s->w; x++) {
++            uint32_t v = get_px(s, x, y);
++            line[x * 3] = (uint8_t)(chan_of(v, s->bmask) * 255 / bmax);
++            line[x * 3 + 1] = (uint8_t)(chan_of(v, s->gmask) * 255 / gmax);
++            line[x * 3 + 2] = (uint8_t)(chan_of(v, s->rmask) * 255 / rmax);
++        }
++        fwrite(line, 1, (size_t)row, f);
++    }
++    free(line);
++    fclose(f);
++}
++
++/* ---- cases ---- */
++typedef struct { rvert_t v[3]; } tri_t;
++static tri_t *g_tris;
++static int g_ntris, g_cap_tris;
++static void tri_reset(void) { g_ntris = 0; }
++static tri_t *tri_add(void) {
++    if (g_ntris == g_cap_tris) { g_cap_tris = g_cap_tris ? g_cap_tris * 2 : 1024; g_tris = (tri_t *)realloc(g_tris, sizeof *g_tris * (size_t)g_cap_tris); }
++    tri_t *t = &g_tris[g_ntris++];
++    memset(t, 0, sizeof *t);
++    return t;
++}
++static rvert_t vert(float x, float y, float z, float rhw, uint32_t argb, uint32_t spec, float u, float v) {
++    rvert_t o;
++    o.x = x, o.y = y, o.z = z, o.rhw = rhw;
++    o.r = (float)((argb >> 16) & 0xFF) / 255.f, o.g = (float)((argb >> 8) & 0xFF) / 255.f;
++    o.b = (float)(argb & 0xFF) / 255.f, o.a = (float)(argb >> 24) / 255.f;
++    o.sr = (float)((spec >> 16) & 0xFF) / 255.f, o.sg = (float)((spec >> 8) & 0xFF) / 255.f;
++    o.sb = (float)(spec & 0xFF) / 255.f, o.fog = (float)(spec >> 24) / 255.f;
++    o.u = u, o.v = v;
++    return o;
++}
++/* A screen-space rectangle as two triangles, texture (u0, v0)-(u1, v1) over it. */
++static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c, float u0, float v0, float u1, float v1) {
++    rvert_t a = vert(x0, y0, z, 1, c, 0, u0, v0), b = vert(x1, y0, z, 1, c, 0, u1, v0);
++    rvert_t d = vert(x0, y1, z, 1, c, 0, u0, v1), e = vert(x1, y1, z, 1, c, 0, u1, v1);
++    tri_t *t = tri_add();
++    t->v[0] = a, t->v[1] = b, t->v[2] = d;
++    t = tri_add();
++    t->v[0] = b, t->v[1] = e, t->v[2] = d;
++}
++static float snap(float f) { return floorf(f * 16.f) / 16.f + 1.f / 32.f; }   /* off the pixel centres' grid: no ties on an edge */
++/* n random triangles: sizes up to `size`, with or without depth and perspective */
++static void soup(int n, int w, int h, float size, int depth, int persp) {
++    for (int i = 0; i < n; i++) {
++        float cx = frnd(-20, (float)w + 20), cy = frnd(-20, (float)h + 20);
++        tri_t *t = tri_add();
++        for (int k = 0; k < 3; k++) {
++            float rhw = persp ? frnd(0.2f, 1.0f) : 1.0f;
++            t->v[k] = vert(snap(cx + frnd(-size, size)), snap(cy + frnd(-size, size)), depth ? frnd(0.05f, 0.95f) : 0.5f, rhw,
++                           rnd() | 0x40000000u, rnd(), frnd(-0.5f, 2.5f), frnd(-0.5f, 2.5f));
++        }
++    }
++}
++static rstate_t state(surf_t *t, surf_t *tex) {
++    rstate_t st;
++    memset(&st, 0, sizeof st);
++    st.target = t, st.zbuf = t->zbuf, st.tex = tex;
++    st.clip_r = t->w, st.clip_b = t->h;
++    st.zwrite = 1, st.zfunc = 4;
++    st.alphafunc = 8;
++    st.srcblend = 2, st.dstblend = 1;
++    st.cull = 1;
++    st.colorop = 4, st.colorarg1 = 2, st.colorarg2 = 0;  /* MODULATE texture, diffuse */
++    st.alphaop = 2, st.alphaarg1 = 2, st.alphaarg2 = 0;  /* SELECTARG1 texture */
++    st.tfactor[0] = 0.8f, st.tfactor[1] = 0.6f, st.tfactor[2] = 0.4f, st.tfactor[3] = 0.5f;
++    return st;
++}
++static int g_fail, g_cases;
++static surf_t *g_bg;                                     /* the target as each case starts */
++/* The triangles gathered, through both renderers into copies of the target;
++ * `exact`: not one pixel may differ; else `allow` of the pixels drawn may be
++ * off by more than a step (an edge that falls differently). */
++static float g_zclear = 1.0f;                            /* what the z-buffer starts at */
++static void run(const char *name, rstate_t st, int exact, double allow, int save) {
++    surf_t *T = st.target, *Z = T->zbuf;
++    memcpy(T->px, g_bg->px, (size_t)T->pitch * (size_t)T->h);
++    hle_dd_mark(T);
++    surf_t *Ts = surf_clone(T), *Zs = Z ? surf_clone(Z) : NULL;
++    if (Zs) {
++        uint16_t zv = (uint16_t)(g_zclear * 65535.f);
++        for (int i = 0; i < Zs->h; i++)
++            for (int x = 0; x < Zs->w; x++) ((uint16_t *)(Zs->px + (size_t)i * (size_t)Zs->pitch))[x] = zv;
++    }
++    Ts->zbuf = Zs;
++    rstate_t ss = st;
++    ss.target = Ts, ss.zbuf = Zs;
++    d3d_raster_prepare(&ss);
++    for (int i = 0; i < g_ntris; i++) d3d_raster_triangle(&ss, &g_tris[i].v[0], &g_tris[i].v[1], &g_tris[i].v[2]);
++    d3d_raster_prepare(&st);
++    if (Z) hle_d3d_gpu->clear(T, 0, 0, T->w, T->h, 2, 0, g_zclear);
++    for (int i = 0; i < g_ntris; i++) hle_d3d_gpu->triangle(&st, &g_tris[i].v[0], &g_tris[i].v[1], &g_tris[i].v[2]);
++    hle_d3d_gpu->sync();
++    cmp_t c = compare(T, Ts, g_bg);
++    int ok = exact ? c.diff == 0 : (double)c.big <= allow * (double)(c.touched ? c.touched : 1);
++    printf("%-4s %-34s %5d tris %7ld px drawn: %6ld differ, %5ld by more than a step (worst %d%s)\n", ok ? "ok" : "FAIL", name, g_ntris,
++           c.touched, c.diff, c.big, c.max, exact ? ", must be exact" : "");
++    if (!ok && c.fx >= 0) printf("       first at (%d, %d): gpu 0x%X, software 0x%X\n", c.fx, c.fy, get_px(T, c.fx, c.fy), get_px(Ts, c.fx, c.fy));
++    if (save || !ok) {
++        char n2[96];
++        snprintf(n2, sizeof n2, "%s-gpu", name), save_bmp(n2, T);
++        snprintf(n2, sizeof n2, "%s-cpu", name), save_bmp(n2, Ts);
++    }
++    g_cases++;
++    if (!ok) g_fail++;
++    free(Ts->own_px), free(Ts);
++    if (Zs) free(Zs->own_px), free(Zs);
++    tri_reset();
++}
++
++static void cases(surf_t *T, const char *tag) {
++    char name[96];
++#define N(s) (snprintf(name, sizeof name, "%s %s", tag, s), name)
++    int w = T->w, h = T->h;
++    surf_t *t565 = surf_new(64, 64, 16, 0xF800, 0x07E0, 0x001F, 0);
++    surf_t *t1555 = surf_new(64, 32, 16, 0x7C00, 0x03E0, 0x001F, 0x8000);
++    surf_t *t4444 = surf_new(32, 64, 16, 0x0F00, 0x00F0, 0x000F, 0xF000);
++    surf_t *t8888 = surf_new(128, 128, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000u);
++    surf_t *tkey = surf_new(64, 64, 16, 0xF800, 0x07E0, 0x001F, 0);
++    surf_fill(t565, 1, 0), surf_fill(t1555, 1, 0), surf_fill(t4444, 1, 0), surf_fill(t8888, 1, 0);
++    surf_fill(tkey, 2, 0xF81F);
++    tkey->ck_src = 1, tkey->ck_lo = tkey->ck_hi = 0xF81F;
++    rstate_t st;
++
++    st = state(T, NULL);
++    for (int i = 0; i < 24; i++) {
++        int x = (int)(rnd() % (unsigned)w), y = (int)(rnd() % (unsigned)h);
++        quad((float)x, (float)y, (float)(x + 10 + rnd() % 200), (float)(y + 10 + rnd() % 150), 0.5f, rnd() | 0xFF000000u, 0, 0, 1, 1);
++    }
++    run(N("rectangles, one colour each"), st, 1, 0, 0);
++
++    st = state(T, NULL);
++    soup(60, w, h, 120, 0, 0);
++    run(N("triangles, shaded"), st, 0, 0.002, 0);
++
++    st = state(T, t565);
++    st.colorop = 2;                                      /* the texture alone */
++    quad(100, 60, 164, 124, 0.5f, 0xFFFFFFFFu, 0, 0, 1, 1);
++    quad(300, 200, 364, 264, 0.5f, 0xFFFFFFFFu, 0, 0, 1, 1);
++    run(N("texture 1:1"), st, 1, 0, 0);
++
++    st = state(T, t565);
++    st.colorop = 2, st.wrap_u = st.wrap_v = 1;
++    /* (not round numbers: a texel boundary exactly on a pixel centre falls either way, in either renderer) */
++    quad(20, 20, 420, 300, 0.5f, 0xFFFFFFFFu, -1.2531f, -0.5017f, 2.7469f, 1.4983f);
++    quad(430, 310, 630, 470, 0.5f, 0xFFFFFFFFu, 0.1013f, 0.1007f, 0.6011f, 0.9003f);
++    run(N("texture nearest, wrapped"), st, 0, 0.002, 0);
++
++    st = state(T, t565);
++    st.colorop = 2;
++    quad(20, 20, 420, 300, 0.5f, 0xFFFFFFFFu, -0.2531f, -0.2517f, 1.2469f, 1.2483f);
++    run(N("texture nearest, clamped"), st, 0, 0.002, 0);
++
++    st = state(T, t8888);
++    st.bilinear = 1;
++    quad(10, 10, 630, 470, 0.5f, 0xFFC0FFA0u, 0, 0, 1, 1);
++    run(N("texture bilinear"), st, 0, 0.002, 0);
++
++    st = state(T, t565);
++    st.bilinear = 1, st.wrap_u = st.wrap_v = 1;
++    soup(50, w, h, 150, 0, 1);
++    run(N("bilinear, wrapped, perspective"), st, 0, 0.004, 1);
++
++    st = state(T, tkey);
++    st.colorkey = 1, st.colorop = 2;
++    quad(40, 40, 600, 440, 0.5f, 0xFFFFFFFFu, 0.0031f, 0.0017f, 2.0031f, 2.0017f);
++    run(N("colour key, nearest"), st, 0, 0.002, 0);
++
++    st = state(T, tkey);
++    st.colorkey = 1, st.bilinear = 1, st.wrap_u = st.wrap_v = 1;
++    quad(40, 40, 600, 440, 0.5f, 0xFFFFFFFFu, 0.0031f, 0.0017f, 2.0031f, 2.0017f);
++    run(N("colour key, bilinear"), st, 0, 0.004, 1);
++
++    st = state(T, t4444);
++    st.alphatest = 1, st.alphafunc = 7, st.alpharef = 128;
++    soup(60, w, h, 100, 0, 0);
++    run(N("alpha test >= 128, 4444"), st, 0, 0.004, 0);
++
++    st = state(T, t1555);
++    st.alphatest = 1, st.alphafunc = 5, st.alpharef = 0;
++    soup(60, w, h, 100, 0, 0);
++    run(N("alpha test > 0, 1555"), st, 0, 0.004, 0);
++
++    static const int blends[][2] = { { 5, 6 }, { 2, 2 }, { 1, 3 }, { 9, 1 }, { 12, 0 }, { 13, 0 }, { 5, 2 }, { 1, 4 }, { 10, 2 }, { 7, 8 }, { 11, 2 } };
++    for (unsigned i = 0; i < sizeof blends / sizeof blends[0]; i++) {
++        char nm[64];
++        st = state(T, t4444);
++        st.blend = 1, st.srcblend = blends[i][0], st.dstblend = blends[i][1];
++        st.alphaop = 4;                                  /* texture alpha times diffuse alpha */
++        soup(50, w, h, 110, 0, 0);
++        snprintf(nm, sizeof nm, "blend %d, %d", blends[i][0], blends[i][1]);
++        run(N(nm), st, 0, 0.004, i == 0);
++    }
++
++    static const int ops[] = { 2, 3, 4, 5, 6, 7, 8, 10, 11, 1 };
++    static const int args[][2] = { { 2, 0 }, { 2, 3 }, { 0x12, 0 }, { 0x22, 3 }, { 3, 0x10 }, { 0, 2 } };
++    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++)
++        for (unsigned j = 0; j < sizeof args / sizeof args[0]; j += (i % 2) + 1) {
++            char nm[64];
++            st = state(T, t8888);
++            st.colorop = ops[i], st.colorarg1 = args[j][0], st.colorarg2 = args[j][1];
++            st.alphaop = ops[(i + 3) % 10], st.alphaarg1 = args[j][1], st.alphaarg2 = args[j][0];
++            st.blend = 1, st.srcblend = 5, st.dstblend = 6;
++            soup(30, w, h, 110, 0, 0);
++            snprintf(nm, sizeof nm, "op %d (%02X, %02X)", ops[i], args[j][0], args[j][1]);
++            run(N(nm), st, 0, 0.004, 0);
++        }
++
++    st = state(T, t565);
++    st.specular = 1, st.fog = 1, st.fog_r = 0.2f, st.fog_g = 0.3f, st.fog_b = 0.6f;
++    soup(60, w, h, 120, 0, 1);
++    run(N("specular and fog"), st, 0, 0.004, 0);
++
++    st = state(T, t565);
++    st.flat = 1;
++    soup(60, w, h, 120, 0, 0);
++    run(N("flat shading"), st, 0, 0.004, 0);
++
++    for (int cull = 2; cull <= 3; cull++) {
++        st = state(T, NULL);
++        st.cull = cull;
++        soup(80, w, h, 120, 0, 0);
++        run(N(cull == 2 ? "cull clockwise" : "cull counter-clockwise"), st, 0, 0.004, 0);
++    }
++
++    st = state(T, NULL);
++    st.clip_l = 100, st.clip_t = 80, st.clip_r = 500, st.clip_b = 400;
++    soup(80, w, h, 200, 0, 0);
++    run(N("viewport smaller than the target"), st, 0, 0.004, 0);
++
++    if (T->zbuf) {
++        static const int zf[] = { 4, 2, 5, 7, 3, 6, 8, 1 };
++        for (unsigned i = 0; i < sizeof zf / sizeof zf[0]; i++) {
++            char nm[64];
++            st = state(T, t565);
++            st.zenable = 1, st.zfunc = zf[i];
++            soup(150, w, h, 160, 1, 1);
++            g_zclear = zf[i] == 5 || zf[i] == 7 ? 0.0f : zf[i] == 3 ? 0.5f : 1.0f;
++            if (zf[i] == 3) for (int k = 0; k < g_ntris; k += 2) g_tris[k].v[0].z = g_tris[k].v[1].z = g_tris[k].v[2].z = 0.5f;
++            snprintf(nm, sizeof nm, "z-buffer, compare %d", zf[i]);
++            run(N(nm), st, 0, 0.01, i == 0);
++            g_zclear = 1.0f;
++        }
++        st = state(T, t565);
++        st.zenable = 1, st.zwrite = 0;
++        soup(150, w, h, 160, 1, 1);
++        run(N("z-buffer, no writes"), st, 0, 0.01, 0);
++
++        st = state(T, NULL);                             /* z beyond 0..1 is clamped, not clipped */
++        st.zenable = 1;
++        soup(40, w, h, 160, 1, 0);
++        for (int i = 0; i < g_ntris; i++) g_tris[i].v[i % 3].z = (i & 1) ? -0.75f : 1.75f;
++        run(N("z outside 0..1"), st, 0, 0.01, 0);
++    }
++
++    for (int k = 0; k < 3; k++) {                        /* everything at once */
++        char nm[64];
++        st = state(T, k == 0 ? t565 : k == 1 ? t4444 : tkey);
++        st.zenable = T->zbuf != NULL, st.bilinear = k != 0, st.wrap_u = 1, st.wrap_v = k == 2, st.colorkey = k == 2;
++        st.specular = k == 1, st.blend = k == 1, st.srcblend = 5, st.dstblend = 6, st.alphatest = k == 1, st.alphafunc = 5, st.alpharef = 32;
++        soup(400, w, h, 90, 1, 1);
++        snprintf(nm, sizeof nm, "400 mixed triangles (%d)", k);
++        run(N(nm), st, 0, 0.01, k == 2);
++    }
++    surf_free(t565), surf_free(t1555), surf_free(t4444), surf_free(t8888), surf_free(tkey);
++#undef N
++}
++
++/* ---- DirectDraw's side ---- */
++/* ddraw.c's blit(), for what the GPU's must match. */
++static void ref_blit(surf_t *d, int dl, int dt, int dr, int db, const surf_t *s, int sl, int st, int sr, int sb, int keyed, uint32_t klo, uint32_t khi) {
++    int dw = dr - dl, dh = db - dt, sw = sr - sl, sh = sb - st;
++    for (int y = 0; y < dh; y++) {
++        int ty = dt + y, sy = st + y * sh / dh;
++        if (ty < 0 || ty >= d->h || sy < 0 || sy >= s->h) continue;
++        for (int x = 0; x < dw; x++) {
++            int tx = dl + x, sx = sl + x * sw / dw;
++            if (tx < 0 || tx >= d->w || sx < 0 || sx >= s->w) continue;
++            uint32_t v = get_px(s, sx, sy);
++            if (keyed && v >= klo && v <= khi) continue;
++            put_px(d, tx, ty, v);
++        }
++    }
++}
++/* The same when the sizes agree and nothing is keyed: ddraw.c copies the rows. */
++static void copy_all(surf_t *d, const surf_t *s) {
++    for (int y = 0; y < d->h; y++) memcpy(d->px + (size_t)y * (size_t)d->pitch, s->px + (size_t)y * (size_t)s->pitch, (size_t)d->w * (size_t)(d->bpp / 8));
++}
++static void check(const char *name, int ok, const char *detail) {
++    printf("%-4s %s%s%s\n", ok ? "ok" : "FAIL", name, detail && *detail ? ": " : "", detail ? detail : "");
++    g_cases++;
++    if (!ok) g_fail++;
++}
++static void ddraw_side(surf_t *T) {
++    char d[160];
++    rstate_t st = state(T, NULL);
++    st.zenable = 0;
++    rvert_t a = vert(10, 10, 0.5f, 1, 0xFF00FF00u, 0, 0, 0), b = vert(40, 10, 0.5f, 1, 0xFF00FF00u, 0, 0, 0), c = vert(10, 40, 0.5f, 1, 0xFF00FF00u, 0, 0, 0);
++
++    /* Up and down again: every pixel the triangle left alone is as it was. */
++    surf_fill(T, 1, 0);
++    surf_t *before = surf_clone(T);
++    d3d_raster_prepare(&st);
++    hle_d3d_gpu->triangle(&st, &a, &b, &c);
++    hle_dd_sync_hook(T);                                 /* as a Lock would */
++    long wrong = 0, drawn = 0;
++    uint32_t green = d3d_pack(T, 0, 1, 0, 1);
++    for (int y = 0; y < T->h; y++)
++        for (int x = 0; x < T->w; x++) {
++            int in = x >= 10 && y >= 10 && (x - 10) + (y - 10) < 30;
++            if (in && get_px(T, x, y) == green) drawn++;
++            else if (!in && get_px(T, x, y) != get_px(before, x, y)) wrong++;
++        }
++    snprintf(d, sizeof d, "%ld pixels changed that the triangle did not cover, %ld of it drawn", wrong, drawn);
++    check("memory -> GPU -> memory keeps every pixel", wrong == 0 && drawn > 400, d);
++
++    /* Blits with the destination on the GPU: plain, keyed, stretched, clipped. */
++    surf_t *S = surf_new(200, 120, T->bpp, T->rmask, T->gmask, T->bmask, T->amask);
++    S->pf_flags = T->pf_flags;
++    surf_fill(S, 2, d3d_pack(S, 1, 0, 1, 0));
++    uint32_t key = d3d_pack(S, 1, 0, 1, 0);
++    static const int bl[][9] = {                         /* dl dt dr db  sl st sr sb  keyed */
++        { 50, 50, 250, 170, 0, 0, 200, 120, 0 }, { 300, 40, 500, 160, 0, 0, 200, 120, 1 }, { 20, 200, 620, 470, 0, 0, 200, 120, 1 },
++        { -60, -30, 140, 90, 0, 0, 200, 120, 0 }, { 560, 420, 760, 540, 0, 0, 200, 120, 1 }, { 200, 100, 260, 130, 20, 10, 180, 110, 0 },
++        { 0, 0, 640, 480, 0, 0, 200, 120, 0 },
++    };
++    for (unsigned i = 0; i < sizeof bl / sizeof bl[0]; i++) {
++        surf_fill(T, 0, 0);
++        surf_t *R = surf_clone(T);
++        rstate_t ss = st;
++        ss.target = R, ss.zbuf = NULL;
++        d3d_raster_prepare(&ss);
++        d3d_raster_triangle(&ss, &a, &b, &c);
++        ref_blit(R, bl[i][0], bl[i][1], bl[i][2], bl[i][3], S, bl[i][4], bl[i][5], bl[i][6], bl[i][7], bl[i][8], key, key);
++        d3d_raster_prepare(&st);
++        hle_d3d_gpu->triangle(&st, &a, &b, &c);          /* the target is the GPU's from here */
++        int took = hle_dd_blit_hook(T, bl[i][0], bl[i][1], bl[i][2], bl[i][3], S, bl[i][4], bl[i][5], bl[i][6], bl[i][7], bl[i][8], key, key);
++        hle_dd_sync_hook(T);
++        cmp_t m = compare(T, R, NULL);
++        snprintf(d, sizeof d, "%d,%d-%d,%d from %d,%d-%d,%d%s: %ld pixels differ%s", bl[i][0], bl[i][1], bl[i][2], bl[i][3], bl[i][4], bl[i][5],
++                 bl[i][6], bl[i][7], bl[i][8] ? " keyed" : "", m.diff, took ? "" : " (not taken by the GPU)");
++        check("blit on the GPU", took && m.diff == 0, d);
++        if (m.diff) save_bmp("blit-gpu", T), save_bmp("blit-cpu", R);
++        free(R->own_px), free(R);
++    }
++    /* A blit from a surface the GPU drew, into one in memory. */
++    {
++        surf_t *D = surf_new(320, 240, T->bpp, T->rmask, T->gmask, T->bmask, T->amask);
++        D->pf_flags = T->pf_flags;
++        surf_fill(D, 0, 0);
++        surf_fill(T, 0, 0);
++        surf_t *R = surf_clone(D), *Tr = surf_clone(T);
++        rstate_t ss = st;
++        ss.target = Tr, ss.zbuf = NULL;
++        d3d_raster_prepare(&ss);
++        d3d_raster_triangle(&ss, &a, &b, &c);
++        ref_blit(R, 30, 20, 130, 100, Tr, 0, 0, 100, 80, 0, 0, 0);
++        d3d_raster_prepare(&st);
++        hle_d3d_gpu->triangle(&st, &a, &b, &c);
++        int took = hle_dd_blit_hook(D, 30, 20, 130, 100, T, 0, 0, 100, 80, 0, 0, 0);
++        hle_dd_sync_hook(D);
++        cmp_t m = compare(D, R, NULL);
++        snprintf(d, sizeof d, "%ld pixels differ%s", m.diff, took ? "" : " (not taken by the GPU)");
++        check("blit from a surface the GPU drew", took && m.diff == 0, d);
++        free(R->own_px), free(R), free(Tr->own_px), free(Tr);
++        surf_free(D);
++    }
++    surf_free(S);
++    free(before->own_px), free(before);
++}
++/* A flip chain: what the presenter is given after each flip. */
++static void flips(int bpp, int wait) {
++    char d[160];
++    surf_t *F = bpp == 16 ? surf_new(640, 480, 16, 0xF800, 0x07E0, 0x001F, 0) : surf_new(640, 480, 32, 0xFF0000, 0xFF00, 0xFF, 0);
++    surf_t *B = surf_clone(F);
++    F->primary = 1, F->back = B;
++    F->pf_flags = B->pf_flags = 0;
++    hle_d3d_gles_wait = wait;
++    int bad = 0, shown_before = 0;
++    for (int i = 0; i < 8; i++) {
++        rstate_t st = state(B, NULL);
++        uint32_t col = 0xFF000000u | (uint32_t)(30 * i + 20) << 16 | (uint32_t)(250 - 30 * i) << 8 | (uint32_t)(i * 9);
++        d3d_raster_prepare(&st);
++        hle_d3d_gpu->clear(B, 0, 0, B->w, B->h, 1, 0xFF101010u, 1.0f);
++        quad(100, 100, 540, 380, 0.5f, col, 0, 0, 1, 1);
++        for (int k = 0; k < g_ntris; k++) hle_d3d_gpu->triangle(&st, &g_tris[k].v[0], &g_tris[k].v[1], &g_tris[k].v[2]);
++        tri_reset();
++        hle_d3d_gpu->end_scene(B);
++        uint8_t *t = F->px;                              /* ddraw.c's Flip */
++        F->px = B->px, B->px = t;
++        hle_dd_flip_hook(F, B);
++        hle_dd_mark(F);
++        const uint8_t *px = hle_dd_frame_hook(F);
++        if (!px) { bad++; continue; }
++        uint32_t v = F->bpp == 16 ? ((const uint16_t *)(px + (size_t)240 * (size_t)F->pitch))[320] : ((const uint32_t *)(px + (size_t)240 * (size_t)F->pitch))[320];
++        int want = wait || i == 0 ? i : i - 1;           /* not waiting: the frame before, after the first */
++        uint32_t wc = 0xFF000000u | (uint32_t)(30 * want + 20) << 16 | (uint32_t)(250 - 30 * want) << 8 | (uint32_t)(want * 9);
++        uint32_t wv = d3d_pack(F, (float)((wc >> 16) & 0xFF) / 255.f, (float)((wc >> 8) & 0xFF) / 255.f, (float)(wc & 0xFF) / 255.f, 1);
++        if (v != wv) bad++;
++        if (want != i) shown_before++;
++    }
++    /* Then DirectDraw reads the front: the last frame must be in memory. */
++    hle_dd_sync_hook(F);
++    uint32_t last = 0xFF000000u | (uint32_t)(30 * 7 + 20) << 16 | (uint32_t)(250 - 30 * 7) << 8 | (uint32_t)(7 * 9);
++    uint32_t lv = d3d_pack(F, (float)((last >> 16) & 0xFF) / 255.f, (float)((last >> 8) & 0xFF) / 255.f, (float)(last & 0xFF) / 255.f, 1);
++    int mem_ok = get_px(F, 320, 240) == lv && get_px(F, 5, 5) == d3d_pack(F, 16 / 255.f, 16 / 255.f, 16 / 255.f, 1);
++    snprintf(d, sizeof d, "%d bpp, %s: %d of 8 frames wrong, %d shown a frame late; the front in memory after a Lock %s", bpp,
++             wait ? "waiting" : "not waiting", bad, shown_before, mem_ok ? "right" : "WRONG");
++    check("flips and what the presenter shows", bad == 0 && mem_ok, d);
++    surf_free(B), surf_free(F);
++}
++
++/* Straight to the screen: what is drawn there is the picture a read brings down. */
++static void direct(int bpp) {
++    char d[200];
++    surf_t *F = bpp == 16 ? surf_new(640, 480, 16, 0xF800, 0x07E0, 0x001F, 0) : surf_new(640, 480, 32, 0xFF0000, 0xFF00, 0xFF, 0);
++    surf_t *B = surf_clone(F);
++    surf_t *tex = surf_new(64, 64, 16, 0xF800, 0x07E0, 0x001F, 0);
++    surf_fill(tex, 1, 0);
++    F->primary = 1, F->back = B;
++    F->pf_flags = B->pf_flags = 0;
++    hle_d3d_gles_direct = 1;
++    uint8_t *got = (uint8_t *)malloc(640 * 480 * 4);
++    long wrong = 0, border = 0;
++    int taken = 0, after = 0;
++    for (int i = 0; i < 4; i++) {
++        rstate_t st = state(B, tex);
++        d3d_raster_prepare(&st);
++        hle_d3d_gpu->clear(B, 0, 0, B->w, B->h, 1, 0xFF203040u + (uint32_t)i * 0x101010u, 1.0f);
++        g_rng = 77u + (uint32_t)i;
++        soup(40, 640, 480, 120, 0, 0);
++        for (int k = 0; k < g_ntris; k++) hle_d3d_gpu->triangle(&st, &g_tris[k].v[0], &g_tris[k].v[1], &g_tris[k].v[2]);
++        tri_reset();
++        hle_d3d_gpu->end_scene(B);
++        uint8_t *t = F->px;
++        F->px = B->px, B->px = t;
++        hle_dd_flip_hook(F, B);
++        hle_dd_mark(F);
++        if (hle_dd_frame_hook(F)) wrong += 1000000;       /* no read was to be started */
++        taken += hle_d3d_gles_present(F, 100, 50, 640, 480, SCREEN_W, SCREEN_H, 0, 0);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++        glReadPixels(100, SCREEN_H - 50 - 480, 640, 480, GL_RGBA, GL_UNSIGNED_BYTE, got);
++        uint8_t edge[4] = { 9, 9, 9, 9 };
++        glReadPixels(99, SCREEN_H - 50 - 240, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, edge);
++        if (edge[0] | edge[1] | edge[2]) border++;
++        hle_dd_sync_hook(F);                             /* the same picture, down to memory */
++        for (int y = 0; y < 480; y++)
++            for (int x = 0; x < 640; x++) {
++                const uint8_t *c = got + ((size_t)(479 - y) * 640 + (size_t)x) * 4;
++                if (d3d_pack(F, c[0] / 255.f, c[1] / 255.f, c[2] / 255.f, 1) != (get_px(F, x, y) & (F->rmask | F->gmask | F->bmask))) wrong++;
++            }
++        after += hle_d3d_gles_present(F, 100, 50, 640, 480, SCREEN_W, SCREEN_H, 0, 0);   /* memory has it now: 0 */
++    }
++    snprintf(d, sizeof d, "%d bpp: %d of 4 frames drawn from the GPU, %ld pixels not the picture's, %ld bars not black, %d drawn when memory had the newer",
++             bpp, taken, wrong, border, after);
++    check("straight to the screen", taken == 4 && !wrong && !border && !after, d);
++    /* The other ways to scale it, and the bars: drawn without an error, the picture's middle where it belongs. */
++    {
++        rstate_t st = state(B, NULL);
++        d3d_raster_prepare(&st);
++        hle_d3d_gpu->clear(B, 0, 0, B->w, B->h, 1, 0xFF4080C0u, 1.0f);
++        hle_d3d_gpu->end_scene(B);
++        uint8_t *t = F->px;
++        F->px = B->px, B->px = t;
++        hle_dd_flip_hook(F, B);
++        hle_dd_mark(F);
++        int bad = 0;
++        for (int smooth = 0; smooth <= 3; smooth++) {
++            uint8_t c[4] = { 0 }, e[4] = { 0 };
++            if (!hle_d3d_gles_present(F, 240, 0, 960, 1080, SCREEN_W, SCREEN_H, smooth, 1)) bad++;
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++            glReadPixels(720, 540, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
++            glReadPixels(100, 540, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, e);      /* a bar: the colour, at 90/255 */
++            if (abs(c[0] - 0x40) > 9 || abs(c[1] - 0x80) > 5 || abs(c[2] - 0xC0) > 9) bad++;
++            if (abs(e[0] - 0x40 * 90 / 255) > 4 || abs(e[1] - 0x80 * 90 / 255) > 3 || abs(e[2] - 0xC0 * 90 / 255) > 4) bad++;
++        }
++        snprintf(d, sizeof d, "%d bpp: %d wrong", bpp, bad);
++        check("straight to the screen, scaled each way, with bars", bad == 0, d);
++        hle_dd_sync_hook(F);
++    }
++    hle_d3d_gles_direct = 0;
++    free(got);
++    surf_free(tex), surf_free(B), surf_free(F);
++}
++
++/* ---- how long a scene takes ----
++ * A scene of the size RE3's heavy ones are said to be (1,100-1,500 triangles):
++ * a background blitted over the back buffer, then textured, shaded, z-tested
++ * triangles over about `cover` of the screen, then a flip and the frame
++ * handed to the presenter. The rasteriser on every core, as the game runs it. */
++static void scene(int ntris, float size) {
++    tri_reset();
++    g_rng = 0xBEEF1234u;
++    soup(ntris, 640, 480, size, 1, 1);
++}
++static void perf(int bpp, int ntris, float size, int bilinear, int frames) {
++    surf_t *F = bpp == 16 ? surf_new(640, 480, 16, 0xF800, 0x07E0, 0x001F, 0) : surf_new(640, 480, 32, 0xFF0000, 0xFF00, 0xFF, 0);
++    surf_t *B = surf_clone(F), *Z = surf_new(640, 480, 16, 0, 0xFFFF, 0, 0);
++    surf_t *BG = surf_clone(F), *tex = surf_new(128, 128, 16, 0x7C00, 0x03E0, 0x001F, 0x8000);
++    F->pf_flags = B->pf_flags = BG->pf_flags = 0;
++    F->primary = 1, F->back = B, F->zbuf = Z, B->zbuf = Z;
++    surf_fill(BG, 0, 0), surf_fill(tex, 1, 0);
++    scene(ntris, size);
++    double px = 0;                                       /* pixels the triangles cover, overdraw counted */
++    for (int i = 0; i < g_ntris; i++) {
++        const rvert_t *v = g_tris[i].v;
++        px += fabs((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[1].y - v[0].y) * (v[2].x - v[0].x)) / 2;
++    }
++    double t_sw = 0, t_gpu[2] = { 0, 0 }, t_gpu_sw[2] = { 0, 0 };
++    /* software: the game's own path */
++    {
++        hle_d3d_gpu = NULL;
++        double t0 = 0;
++        for (int f = -3; f < frames; f++) {
++            if (f == 0) t0 = now_ms();
++            rstate_t st = state(B, tex);
++            st.zenable = 1, st.bilinear = bilinear, st.wrap_u = st.wrap_v = 1;
++            copy_all(B, BG);
++            memset(Z->px, 0xFF, (size_t)Z->pitch * (size_t)Z->h);
++            d3d_raster_prepare(&st);
++            for (int k = 0; k < g_ntris; k++) d3d_raster_submit_triangle(&st, &g_tris[k].v[0], &g_tris[k].v[1], &g_tris[k].v[2]);
++            d3d_raster_flush();
++            uint8_t *t = F->px;
++            F->px = B->px, B->px = t;
++            hle_dd_mark(F);
++        }
++        t_sw = (now_ms() - t0) / frames;
++    }
++    extern const d3d_gpu_t *g_selftest_gpu;
++    hle_d3d_gpu = g_selftest_gpu;
++    for (int sw = 0; sw < 1; sw++)
++        for (int wait = 0; wait < 2; wait++) {
++            hle_d3d_gles_wait = wait;
++            double t0 = 0, tri_ms = 0;
++            uint32_t sum = 0;
++            extern double hle_d3d_gles_prof[8];
++            for (int f = -5; f < frames; f++) {
++                if (f == 0) t0 = now_ms(), memset(hle_d3d_gles_prof, 0, sizeof hle_d3d_gles_prof);
++                rstate_t st = state(B, tex);
++                st.zenable = 1, st.bilinear = bilinear, st.wrap_u = st.wrap_v = 1;
++                if (!hle_dd_blit_hook(B, 0, 0, 640, 480, BG, 0, 0, 640, 480, 0, 0, 0)) {
++                    hle_dd_sync_hook(B);
++                    copy_all(B, BG);
++                    hle_dd_mark(B);
++                }
++                d3d_raster_prepare(&st);
++                hle_d3d_gpu->clear(B, 0, 0, 640, 480, 2, 0, 1.0f);
++                double t1 = now_ms();
++                for (int k = 0; k < g_ntris; k++) hle_d3d_gpu->triangle(&st, &g_tris[k].v[0], &g_tris[k].v[1], &g_tris[k].v[2]);
++                tri_ms += now_ms() - t1;
++                hle_d3d_gpu->end_scene(B);
++                uint8_t *t = F->px;
++                F->px = B->px, B->px = t;
++                hle_dd_flip_hook(F, B);
++                hle_dd_mark(F);
++                const uint8_t *p = hle_dd_frame_hook(F);
++                if (p) sum += p[1000];
++            }
++            hle_d3d_gles_finish();
++            double t = (now_ms() - t0) / frames;
++            if (sw) t_gpu_sw[wait] = t; else t_gpu[wait] = t;
++            (void)sum;
++            if (getenv("PROF")) {
++                const double *pr = hle_d3d_gles_prof;
++                printf("   %s: %.2f ms = triangles gathered %.2f (this thread); on the renderer's: blit %.2f, draw %.2f, read started %.2f, waited %.2f, pixels converted %.2f, surfaces up %.2f\n",
++                       wait ? "this frame" : "frame before", t, tri_ms / frames, pr[0] / frames, pr[1] / frames,
++                       pr[2] / frames, pr[3] / frames, pr[4] / frames, pr[5] / frames);
++            }
++            hle_dd_sync_hook(F), hle_dd_sync_hook(B);
++        }
++    /* Straight to the screen: nothing comes down. No more than two frames ahead of the GPU, as a window's swaps would keep it. */
++    double t_dir = 0, t_dir_cpu = 0;
++    {
++        hle_d3d_gles_direct = 1;
++        GLsync fence[2] = { 0, 0 };
++        double t0 = 0;
++        for (int f = -5; f < frames * 2; f++) {
++            if (f == 0) t0 = now_ms(), t_dir_cpu = 0;
++            double c0 = now_ms();
++            rstate_t st = state(B, tex);
++            st.zenable = 1, st.bilinear = bilinear, st.wrap_u = st.wrap_v = 1;
++            if (!hle_dd_blit_hook(B, 0, 0, 640, 480, BG, 0, 0, 640, 480, 0, 0, 0)) {
++                hle_dd_sync_hook(B);
++                copy_all(B, BG);
++                hle_dd_mark(B);
++            }
++            d3d_raster_prepare(&st);
++            hle_d3d_gpu->clear(B, 0, 0, 640, 480, 2, 0, 1.0f);
++            for (int k = 0; k < g_ntris; k++) hle_d3d_gpu->triangle(&st, &g_tris[k].v[0], &g_tris[k].v[1], &g_tris[k].v[2]);
++            hle_d3d_gpu->end_scene(B);
++            uint8_t *t = F->px;
++            F->px = B->px, B->px = t;
++            hle_dd_flip_hook(F, B);
++            hle_dd_mark(F);
++            if (!hle_d3d_gles_present(F, 0, 0, SCREEN_W, SCREEN_H, SCREEN_W, SCREEN_H, 2, 0)) printf("   (a frame was not drawn from the GPU)\n");
++            GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++            glFlush();
++            t_dir_cpu += now_ms() - c0;
++            if (fence[f & 1]) glClientWaitSync(fence[f & 1], 0, 2000000000), glDeleteSync(fence[f & 1]);
++            fence[f & 1] = s;
++        }
++        hle_d3d_gles_finish();
++        glFinish();
++        t_dir = (now_ms() - t0) / (frames * 2), t_dir_cpu /= frames * 2;
++        for (int i = 0; i < 2; i++) if (fence[i]) glDeleteSync(fence[i]);
++        hle_d3d_gles_direct = 0;
++        hle_dd_sync_hook(F), hle_dd_sync_hook(B);
++    }
++    printf("perf %2d bpp %5d triangles, %4.1fx the screen, %s: software %6.2f ms | GPU %5.2f ms (frame before) %5.2f ms (this frame)"
++           " | straight to a %dx%d screen %5.2f ms (%.2f ms of it this thread's)\n",
++           bpp, ntris, px / (640.0 * 480.0), bilinear ? "bilinear" : "nearest ",
++           t_sw, t_gpu[0], t_gpu[1], SCREEN_W, SCREEN_H, t_dir, t_dir_cpu);
++    (void)t_gpu_sw;
++    surf_free(tex), surf_free(BG), surf_free(Z), surf_free(B), surf_free(F);
++}
++const d3d_gpu_t *g_selftest_gpu;
++
++int main(int argc, char **argv) {
++    g_out = argc > 1 ? argv[1] : NULL;
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    if (egl_init()) return 2;
++    hle_d3d_gles_enter = enter_hook;
++    if (hle_d3d_gles_enable()) return 2;
++    g_selftest_gpu = hle_d3d_gpu;
++    printf("GL: %s | %s\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
++
++    if (getenv("PERF_ONLY")) goto timing;
++    surf_t *T16 = surf_new(640, 480, 16, 0xF800, 0x07E0, 0x001F, 0), *Z16 = surf_new(640, 480, 16, 0, 0xFFFF, 0, 0);
++    surf_t *T32 = surf_new(640, 480, 32, 0xFF0000, 0xFF00, 0xFF, 0), *Z32 = surf_new(640, 480, 16, 0, 0xFFFF, 0, 0);
++    T16->pf_flags = T32->pf_flags = 0;                   /* the display's format, as a back buffer has it */
++    T16->zbuf = Z16, T32->zbuf = Z32;
++    if (!getenv("QUICK")) {                              /* QUICK=1: only DirectDraw's side and the screen */
++        surf_fill(T16, 0, 0);
++        g_bg = surf_clone(T16);
++        cases(T16, "565 ");
++        free(g_bg->own_px), free(g_bg);
++        surf_fill(T32, 0, 0);
++        g_bg = surf_clone(T32);
++        cases(T32, "8888");
++    }
++    ddraw_side(T16);
++    ddraw_side(T32);
++    flips(16, 0), flips(16, 1), flips(32, 0), flips(32, 1);
++    direct(16), direct(32);
++    {
++        unsigned e = hle_d3d_gles_error(), e2 = glGetError();
++        char d[64];
++        snprintf(d, sizeof d, "0x%X on the renderer's context, 0x%X on the presenter's", e, e2);
++        check("no OpenGL error in all of it", !e && !e2, e || e2 ? d : "");
++    }
++    printf("%d of %d checks failed\n", g_fail, g_cases);
++
++    if (getenv("QUICK") || getenv("NO_PERF")) return g_fail ? 1 : 0;
++timing:
++    if (getenv("PERF_CUSTOM")) {                         /* "bpp triangles size bilinear frames" */
++        int a[5] = { 16, 1300, 28, 0, 60 };
++        sscanf(getenv("PERF_CUSTOM"), "%d %d %d %d %d", &a[0], &a[1], &a[2], &a[3], &a[4]);
++        perf(a[0], a[1], (float)a[2], a[3], a[4]);
++        return 0;
++    }
++    perf(16, 1300, 28, 0, 60);
++    perf(16, 1300, 28, 1, 60);
++    perf(32, 1300, 28, 0, 60);
++    perf(32, 1300, 28, 1, 60);
++    perf(16, 1500, 45, 1, 60);
++    perf(32, 1500, 45, 1, 60);
++    perf(32, 4000, 45, 1, 40);
++    return g_fail ? 1 : 0;
++}
+diff --git a/runtime/win32hle/ddraw.c b/runtime/win32hle/ddraw.c
+index 4884e2d..b4477dc 100644
+--- a/runtime/win32hle/ddraw.c
++++ b/runtime/win32hle/ddraw.c
+@@ -126,6 +126,7 @@ surf_t *hle_dd_surf(uint32_t obj) {
+     return S(obj);
+ }
+ void hle_dd_mark(surf_t *s) { s->gen++; if (s == g_primary) { g_frame_seq++; if (hle_dd_primary_hook) hle_dd_primary_hook(); } }
++surf_t *hle_dd_primary(void) { return g_primary; }
+ void hle_dd_mode(int *w, int *h, int *bpp) { *w = g_mode_w, *h = g_mode_h, *bpp = g_mode_bpp; }
+ 
+ static void masks(int bpp, uint32_t *r, uint32_t *g, uint32_t *b) {
+diff --git a/runtime/win32hle/ddraw_int.h b/runtime/win32hle/ddraw_int.h
+index f7cf126..c3de8d2 100644
+--- a/runtime/win32hle/ddraw_int.h
++++ b/runtime/win32hle/ddraw_int.h
+@@ -48,5 +48,6 @@ extern int (*hle_dd_blit_hook)(surf_t *d, int dl, int dt, int dr, int db, surf_t
+ extern const uint8_t *(*hle_dd_frame_hook)(surf_t *primary);   /* NULL: the primary's own pixels */
+ /* Tell the presenter a surface changed (it shows the primary). */
+ void hle_dd_mark(surf_t *s);
++surf_t *hle_dd_primary(void);                            /* NULL: there is none */
+ 
+ #endif
+diff --git a/runtime/win32hle/screen.c b/runtime/win32hle/screen.c
+index 25f84ef..815da44 100644
+--- a/runtime/win32hle/screen.c
++++ b/runtime/win32hle/screen.c
+@@ -291,6 +291,24 @@ static void pace(void) {
+     last_call = now;
+     g_pace_k = k, g_pace_hz = hz;
+ }
++int (*hle_screen_gpu_present_hook)(int x, int y, int w, int h, int out_w, int out_h, int smooth, int bars);
++void (*hle_screen_gpu_fetch_hook)(void);
++/* Where a w by h picture goes in a ww by wh window (g_dst), as present places it. */
++static void gpu_place(int w, int h, int ww, int wh) {
++    if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
++    else g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
++    if (g_mode == 4) {
++        int k = ww / w < wh / h ? ww / w : wh / h;
++        if (k < 1) k = 1;
++        g_dst.w = w * k, g_dst.h = h * k;
++    }
++    if (g_fit == 1) g_dst.w = ww, g_dst.h = wh;
++    else if (g_fit == 2) {
++        if ((long long)ww * h > (long long)wh * w) g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
++        else g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
++    }
++    g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
++}
+ /* flip: the game flipped, and this frame is shown, paced (pace). */
+ static void present(int flip) {
+     const uint8_t *px;
+@@ -306,8 +324,30 @@ static void present(int flip) {
+     int fresh = flip || seq != g_shown_seq;
+     g_shown_seq = seq, g_last_present = now;
+     if (fresh && hle_screen_fresh_hook) hle_screen_fresh_hook(flip);
++    /* The picture may be on the GPU and not in px (hle_screen_gpu_present_hook):
++     * shown from there when nothing here works on the pixels, else brought down. */
++    int gpu = 0;
++#ifndef __EMSCRIPTEN__
++    if (hle_screen_gpu_present_hook && g_ren && g_win) {
++        gpu = bpp != 8 && !g_menu_depth && g_mode != 2 && !hle_screen_frame_hook && !hle_screen_overlay_hook && !hle_screen_compose_hook;
++        if (!gpu && hle_screen_gpu_fetch_hook) hle_screen_gpu_fetch_hook();
++    }
++#endif
+     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
+     if (!g_ren) return;
++    if (gpu) {
++        int ww, wh;
++        SDL_GetRendererOutputSize(g_ren, &ww, &wh);
++        gpu_place(w, h, ww, wh);
++        int k = g_dst.w / w < g_dst.h / h ? g_dst.w / w : g_dst.h / h;
++        int smooth = g_mode == 1 ? 1 : g_mode == 0 && k >= 1 && (w * k != g_dst.w || h * k != g_dst.h) ? k : 0;
++        if (hle_screen_gpu_present_hook(g_dst.x, g_dst.y, g_dst.w, g_dst.h, ww, wh, smooth, g_bars)) {
++            if (flip) pace();
++            SDL_GL_SwapWindow(g_win);
++            if (flip) g_paced_back = SDL_GetPerformanceCounter();
++            return;
++        }
++    }
+ #ifdef __EMSCRIPTEN__
+     /* The page draws the frame with WebGL on its own thread (index.html's
+      * ra2Present): SDL's software renderer scaled it on this thread and
+diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
+index b6ee356..55672c1 100644
+--- a/runtime/win32hle/win32hle.h
++++ b/runtime/win32hle/win32hle.h
+@@ -365,6 +365,16 @@ void hle_screen_title(const char *title);
+ extern int (*hle_screen_cursor_hook)(void);   /* nonzero: show the cursor the guest set (its Win32 menus); unset: the game draws its own */
+ extern void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* each shown frame */
+ extern void (*hle_screen_fresh_hook)(int flip);   /* each new frame shown (flip: by a flip), not a repeat */
++/* A Direct3D renderer that draws with the window's own OpenGL (ES) can show
++ * the primary's picture itself, with nothing brought down to memory for it:
++ * present_hook draws it over x, y, w, h (y from the top) of the out_w by
++ * out_h window and returns 1 - the presenter only swaps - or returns 0 when
++ * memory has the newer pixels. smooth: 0 nearest, 1 bilinear, k > 1 each
++ * texel k times, then bilinear. bars: beside the picture a dark blur of it,
++ * else black. fetch_hook brings the picture into memory, for a frame the
++ * presenter must draw from the pixels (a menu over it, a hook on them). */
++extern int (*hle_screen_gpu_present_hook)(int x, int y, int w, int h, int out_w, int out_h, int smooth, int bars);
++extern void (*hle_screen_gpu_fetch_hook)(void);
+ extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);   /* a 2x picture */
+ /* Preferred over compose_hook when set: the presenter scales the 1x frame and
+  * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent

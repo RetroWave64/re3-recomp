@@ -69,7 +69,7 @@ fail=0
 for p in $pids; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
 [ "${RUNTIME_ONLY:-0}" = 1 ] && { echo "runtime objects in $B/obj"; exit 0; }
-$CC -shared -o "$OUT/libmain.so" $OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
+$CC -shared -o "$OUT/libmain.so" $OBJS -L"$OUT" -lSDL2 -lGLESv3 -lEGL -llog -landroid -lm -Wl,--no-undefined
 
 # --- libmerce.so: The Mercenaries (RE3_MERCE.exe, from tools/lift.py --merce), when lifted ---
 # Its own lifted code with the same runtime objects; the app loads one or the other.
@@ -89,7 +89,7 @@ if [ -f "$HERE/gen/merce/c/recomp_funcs.h" ]; then
   fail=0
   for p in $pids; do wait "$p" || fail=1; done
   [ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
-  $CC -shared -o "$OUT/libmerce.so" $MOBJS $RT_OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
+  $CC -shared -o "$OUT/libmerce.so" $MOBJS $RT_OBJS -L"$OUT" -lSDL2 -lGLESv3 -lEGL -llog -landroid -lm -Wl,--no-undefined
 fi
 ls -la "$OUT"
 

@@ -171,6 +171,13 @@ they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
 - Fire and explosions dropped the game to 23-25 fps: they cover the screen many times over
   with see-through layers. Those layers now draw 3-5 times faster, and a busy scene's drawing
   time about halves (`patches/pcrecomp-0007`).
+- Direct3D now draws on the GPU (OpenGL ES 3.0, `patches/pcrecomp-0008`), and the frames go
+  from the GPU to the screen without coming back to memory. On a Mali-G57 (Unisoc T620) the
+  game holds its ~29 fps in a scene of ~1,900 triangles with the game thread waiting about
+  1-2 ms a frame for drawing (software took 10-12 ms a frame in a lighter scene). Movies,
+  menus and anything the game writes to a surface itself still go through memory as before. `RE3_GPU=0` in `re3.env` (in the
+  game folder) brings back the software rasteriser; it is also used when the device has no
+  OpenGL ES 3 context to give.
 
 The tracker's map is made again on the device after an update when its format changed.
 
@@ -181,6 +188,8 @@ The tracker's map is made again on the device after an update when its format ch
 - Items page: the "Mines out" message and the guard during cutscenes are untested.
 - The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
   page actions in it are untested.
+- The GPU renderer was tested on one device (Mali-G57, Android 14), not yet on the Thor's
+  Adreno; if the picture is wrong there, `RE3_GPU=0` in `re3.env` turns it off.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
   screens and tested only on it. On a phone with one screen the game should run with the
   mini-map and the touch controls, but that is untested: both were tried on the Thor's top
