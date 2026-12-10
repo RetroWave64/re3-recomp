@@ -178,7 +178,7 @@ final class OnDeviceBuild {
             Arrays.sort(rts);
             for (File f : objs) ld.add(f.getPath());
             for (File f : rts) ld.add(f.getPath());
-            ld.addAll(Arrays.asList("-L" + bin, "-L" + sys, "-lSDL2", "-llog", "-landroid", "-lm",
+            ld.addAll(Arrays.asList("-L" + bin, "-L" + sys, "-lSDL2", "-lGLESv3", "-lEGL", "-llog", "-landroid", "-lm",
                     rt + "/libclang_rt.builtins-aarch64-android.a", rt + "/aarch64/libunwind.a", "-ldl", "-lc",
                     rt + "/libclang_rt.builtins-aarch64-android.a", sys + "/crtend_so.o"));
             run(ld, work, env, out, null);

@@ -177,6 +177,13 @@ they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
   drawing path. The app now writes `TextureAdjust=off` and the whole `[Fullscreen]` block before
   each start. The runtime also edits `bio3.ini` in place now instead of adding a section at every
   write, and reports a 32-bit desktop as Windows does (`patches/pcrecomp-0008`).
+- Direct3D can draw on the GPU (OpenGL ES 3.0, `patches/pcrecomp-0009`), with the frames
+  going from the GPU to the screen without coming back to memory. It is off for now: `RE3_GPU=1`
+  in `re3.env` (in the game folder) turns it on. On a Mali-G57 (Unisoc T620) the game holds its
+  ~29 fps in a scene of ~1,900 triangles with the game thread waiting about 1-2 ms a frame for
+  drawing (software took 10-12 ms a frame in a lighter scene). Movies, menus and anything the
+  game writes to a surface itself still go through memory as before. With no OpenGL ES 3
+  context the software rasteriser stays.
 
 The tracker's map is made again on the device after an update when its format changed.
 
@@ -187,6 +194,8 @@ The tracker's map is made again on the device after an update when its format ch
 - Items page: the "Mines out" message and the guard during cutscenes are untested.
 - The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
   page actions in it are untested.
+- The GPU renderer (off unless `RE3_GPU=1`) was tested on one device (Mali-G57, Android 14),
+  not yet on the Thor's Adreno.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
   screens and tested only on it. On a phone with one screen the game should run with the
   mini-map and the touch controls, but that is untested: both were tried on the Thor's top

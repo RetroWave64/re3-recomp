@@ -163,6 +163,7 @@ static void blit_frame(plm_frame_t *f, uint32_t surface, const int32_t *rect) {
     size_t need = (size_t)f->width * f->height * 4;
     if (need > cap) { free(rgba); rgba = malloc(need); cap = rgba ? need : 0; if (!rgba) return; }
     plm_frame_to_rgba(f, rgba, (int)f->width * 4);
+    if (hle_dd_sync_hook) hle_dd_sync_hook(s);           /* a GPU renderer's newer picture of it: into memory before this writes there */
     uint32_t rm = s->rmask, gm = s->gmask, bm = s->bmask, am = s->amask;
     if (!rm && !gm && !bm) {                             /* no masks recorded: the usual ones */
         if (s->bpp == 16) rm = 0xF800, gm = 0x07E0, bm = 0x001F;

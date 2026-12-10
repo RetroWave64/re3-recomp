@@ -17,6 +17,7 @@
 #include "win32hle.h"
 #include "host.h"
 #include "ddraw_int.h"
+int re3_gles_start(void);                              /* re3_gles.c */
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -52,6 +53,7 @@ static void *game_thread(void *arg) {
         const char *a = getenv("RE3_ASPECT");
         hle_screen_fit(a && !strcmp(a, "4:3") ? 0 : a && !strcmp(a, "zoom") ? 2 : 1);
     }
+    re3_gles_start();                                  /* Direct3D on the GPU (OpenGL ES 3) with RE3_GPU=1 */
     re3_pad_init();                                    /* the Thor's buttons as the game's keys */
     if (recomp_host_boot_permissive(exe)) { fprintf(stderr, "[re3] boot failed: %s\n", exe); g_rc = 2; return NULL; }
     g_re3_booted = 1;                                  /* the tracker may read guest memory now */
