@@ -14,7 +14,8 @@
  *
  * re3.env: RE3_GPU=0 keeps the software rasteriser. RE3_GPU_MEMORY=1 draws on
  * the GPU but presents from memory (each frame is read back: slower, for
- * comparing).
+ * comparing). RE3_SCALE=2 or 3 (set by the app from OPTIONS > RESOLUTION; re3.env
+ * overrides it) draws Direct3D at that many times the picture's size.
  * HLE_GLESSTATS=1, HLE_GLESTRACE=1: see d3d_gles.h.
  */
 #include <stdio.h>
@@ -100,6 +101,8 @@ int re3_gles_start(void) {
     SDL_GL_SetSwapInterval(1);
     hle_d3d_gles_enter = enter;
     hle_d3d_gles_present_enter = show_enter;
+    e = getenv("RE3_SCALE");                             /* RESOLUTION: 3D drawn 1, 2 or 3 times the picture's size */
+    if (e && atoi(e) > 1) hle_d3d_gles_scale = atoi(e);
     if (g_draw == EGL_NO_CONTEXT || hle_d3d_gles_enable()) {
         hle_d3d_gles_enter = NULL, hle_d3d_gles_present_enter = NULL;
         if (before) SDL_GL_MakeCurrent(g_w, before);

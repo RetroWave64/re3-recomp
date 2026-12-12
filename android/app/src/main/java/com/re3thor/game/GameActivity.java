@@ -195,6 +195,7 @@ public class GameActivity extends SDLActivity {
         // The game's folder, for the native side: set before SDL starts the game's thread.
         try {
             android.system.Os.setenv(GameFiles.ENV_DIR, String.valueOf(GameFiles.dir(this)), true);
+            android.system.Os.setenv("RE3_SCALE", String.valueOf(scale(this)), true);
         } catch (android.system.ErrnoException e) {
             Log.w("game", "cannot set " + GameFiles.ENV_DIR, e);
         }
@@ -302,6 +303,16 @@ public class GameActivity extends SDLActivity {
      *  bottom screen, ON always, OFF never. */
     public static final String PREF_MINIMAP = "minimap", MINIMAP_AUTO = "auto", MINIMAP_ON = "on", MINIMAP_OFF = "off";
     public static final String[] MINIMAPS = { MINIMAP_AUTO, MINIMAP_ON, MINIMAP_OFF };
+
+    /** RESOLUTION: the 3D drawn 1, 2 or 3 times the picture's size on the GPU (RE3_SCALE,
+     *  re3_gles.c; pcrecomp patch 0010). 1, the game's own, by default. */
+    public static final String PREF_SCALE = "scale";
+    public static final int SCALE_MAX = 3;
+
+    public static int scale(android.content.Context c) {
+        int s = c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getInt(PREF_SCALE, 1);
+        return s < 1 ? 1 : Math.min(s, SCALE_MAX);
+    }
 
     /** PERFORMANCE: the frame rate over the game (PerfOverlay). Off by default. */
     public static final String PREF_PERF = "perf";

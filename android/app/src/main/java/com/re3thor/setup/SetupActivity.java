@@ -343,6 +343,22 @@ public final class SetupActivity extends Activity {
                 ? "Sharper models and text; the device works about three times as hard and runs warmer."
                 : "About a third of the work of 1024×768: cooler, and steady in busy scenes.");
         menu.label(picture, () -> "PICTURE   " + (prefs.getBoolean(PREF_SHARP, false) ? "1024 × 768" : "640 × 480"));
+        // RESOLUTION: the 3D drawn 1, 2 or 3 times the picture's size on the GPU (RE3_SCALE)
+        Runnable flipScale = () -> {
+            prefs.edit().putInt(GameActivity.PREF_SCALE, GameActivity.scale(this) % GameActivity.SCALE_MAX + 1).apply();
+            menu.refresh();
+        };
+        TextView resolution = menu.add("", flipScale, flipScale, () -> new String[] {
+                "Models and effects drawn at the picture's own size, as the game draws them.",
+                "Models and effects drawn at twice the size: smoother edges and finer detail. "
+                        + "The work is the GPU's; backgrounds stay as they were made.",
+                "Models and effects at three times the size: the smoothest edges. "
+                        + "The GPU works hardest; backgrounds stay as they were made.",
+        }[GameActivity.scale(this) - 1]);
+        menu.label(resolution, () -> {
+            int s = GameActivity.scale(this), w = prefs.getBoolean(PREF_SHARP, false) ? 1024 : 640, h = w * 3 / 4;
+            return "RESOLUTION   " + (s == 1 ? "ORIGINAL" : s + "×  (" + w * s + " × " + h * s + ")");
+        });
         // TRACKER: MAP, then STATUS, then OFF (stored as on/off and the page it opens on)
         java.util.function.IntSupplier trackerAt = () -> !prefs.getBoolean(GameActivity.PREF_TRACKER, true) ? 2
                 : prefs.getBoolean(GameActivity.PREF_TRACKER_STATUS, false) ? 1 : 0;
@@ -398,6 +414,7 @@ public final class SetupActivity extends Activity {
         menu.back = back;
 
         col.addView(picture);
+        col.addView(resolution);
         col.addView(tracker);
         col.addView(mini);
         col.addView(touch);

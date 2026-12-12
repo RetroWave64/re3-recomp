@@ -1,0 +1,340 @@
+diff --git a/runtime/win32hle/d3d_gles.c b/runtime/win32hle/d3d_gles.c
+index ffad87f..63a2aae 100644
+--- a/runtime/win32hle/d3d_gles.c
++++ b/runtime/win32hle/d3d_gles.c
+@@ -44,6 +44,21 @@ uint32_t hle_ticks_ms(void);                             /* win32hle.h */
+ int (*hle_d3d_gles_enter)(void);
+ static int enter(void) { return !hle_d3d_gles_enter || hle_d3d_gles_enter() == 0; }
+ 
++/* ---- the drawing scale ----
++ * Every surface Direct3D draws into is drawn hle_d3d_gles_scale times its
++ * size each way on the GPU (its colour texture and its z-buffer), the
++ * game's coordinates scaled up with it: the same picture with finer
++ * triangles, texture filtering and edges. Everything else stays the game's
++ * size. Pixels going up from memory are drawn into the bigger texture from
++ * one of the game's size (g_stg), and pixels coming down are made the
++ * game's size the same way first (smoothed: each pixel the average of its
++ * block at 2). The presenter shrinks a picture bigger than it is shown with
++ * the texture's mipmaps. Set before hle_d3d_gles_enable; 1 to 4. */
++int hle_d3d_gles_scale = 1;
++static int S = 1;                                        /* the scale in use, fixed once enabled */
++static GLuint g_stg, g_stg_fbo;                          /* the game's size: pixels on their way up or down */
++static int g_stg_w, g_stg_h;
++
+ /* ---- the shaders ---- */
+ static const char *k_vs =
+ "#version 300 es\n"
+@@ -52,6 +67,7 @@ static const char *k_vs =
+ "layout(location = 2) in vec4 a_spec;\n"                 /* specular, and the fog factor in w */
+ "layout(location = 3) in vec2 a_uv;\n"
+ "uniform vec2 u_size;\n"
++"uniform float u_ps;\n"                                  /* a point's size: the drawing scale */
+ "out vec4 v_dif;\n"
+ "out vec4 v_spec;\n"
+ "out vec2 v_uv;\n"
+@@ -61,7 +77,7 @@ static const char *k_vs =
+ /* Row 0 is the top row: y is not flipped. z: see the fragment shader. */
+ "    gl_Position = vec4((a_p.x / u_size.x * 2.0 - 1.0) * w, (a_p.y / u_size.y * 2.0 - 1.0) * w, 0.0, w);\n"
+ "    v_dif = a_dif, v_spec = a_spec, v_uv = a_uv, v_zw = a_p.z * w;\n"
+-"    gl_PointSize = 1.0;\n"
++"    gl_PointSize = max(u_ps, 1.0);\n"
+ "}\n";
+ 
+ /* What a draw is shaded with: rstate_t's per-pixel part.
+@@ -166,7 +182,8 @@ static const char *k_fs =
+ /* DirectDraw's blit (ddraw.c's blit()): each pixel of the destination
+  * rectangle from source pixel (sl + x * sw / dw, st + y * sh / dh), none
+  * outside the source, none whose value in the source's own format is in
+- * the colour key's range. */
++ * the colour key's range. Both ends are drawn u_sc times the game's size:
++ * x and the source pixel are in those finer pixels (at 1, the same sum). */
+ static const char *k_fs_blit =
+ "#version 300 es\n"
+ "precision highp float;\n"
+@@ -175,11 +192,12 @@ static const char *k_fs_blit =
+ "uniform ivec4 u_d, u_s;\n"                              /* l, t, w, h */
+ "uniform uvec4 u_key;\n"                                 /* keyed, lo, hi */
+ "uniform ivec4 u_sh, u_bits;\n"
++"uniform int u_sc;\n"
+ "out vec4 o_col;\n"
+ "void main() {\n"
+-"    int x = int(gl_FragCoord.x) - u_d.x, y = int(gl_FragCoord.y) - u_d.y;\n"
+-"    if (x < 0 || y < 0 || x >= u_d.z || y >= u_d.w) discard;\n"
+-"    int sx = u_s.x + x * u_s.z / u_d.z, sy = u_s.y + y * u_s.w / u_d.w;\n"
++"    int x = int(gl_FragCoord.x) - u_d.x * u_sc, y = int(gl_FragCoord.y) - u_d.y * u_sc;\n"
++"    if (x < 0 || y < 0 || x >= u_d.z * u_sc || y >= u_d.w * u_sc) discard;\n"
++"    int sx = u_s.x * u_sc + x * u_s.z / u_d.z, sy = u_s.y * u_sc + y * u_s.w / u_d.w;\n"
+ "    ivec2 sz = textureSize(u_src, 0);\n"
+ "    if (sx < 0 || sy < 0 || sx >= sz.x || sy >= sz.y) discard;\n"
+ "    vec4 c = texelFetch(u_src, ivec2(sx, sy), 0);\n"
+@@ -319,12 +337,12 @@ static void unpin(GLuint color) {
+ }
+ 
+ static GLuint g_prog, g_prog_blit, g_vao, g_vbo, g_blank, g_blank_key;
+-static GLuint g_prog_show, g_vao_none, g_smp_linear, g_small, g_small_fbo;
++static GLuint g_prog_show, g_vao_none, g_smp_linear, g_smp_mip, g_small, g_small_fbo;
+ static GLint g_us_rect, g_us_tex;
+ #define SMALL_W 24
+ #define SMALL_H 15
+-static GLint g_u_size, g_u_a, g_u_b, g_u_c, g_u_d, g_u_tf, g_u_fogc;
+-static GLint g_ub_size, g_ub_d, g_ub_s, g_ub_key, g_ub_sh, g_ub_bits;
++static GLint g_u_size, g_u_ps, g_u_a, g_u_b, g_u_c, g_u_d, g_u_tf, g_u_fogc;
++static GLint g_ub_size, g_ub_d, g_ub_s, g_ub_key, g_ub_sh, g_ub_bits, g_ub_sc;
+ static uint32_t g_depth_ids;
+ 
+ static surf_t *g_ts, *g_zs;                              /* the pass's target and z-buffer */
+@@ -479,27 +497,48 @@ static void from_rgba(const gpk_t *k, const uint8_t *in, uint8_t *px) {
+ }
+ 
+ /* ---- textures ---- */
+-static GLuint new_tex(GLenum fmt, int w, int h) {
++static GLuint new_tex_levels(GLenum fmt, int w, int h, int levels) {
+     GLuint t;
+     glGenTextures(1, &t);
+     glActiveTexture(GL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, t);
+-    glTexStorage2D(GL_TEXTURE_2D, 1, fmt, w, h);
++    glTexStorage2D(GL_TEXTURE_2D, levels, fmt, w, h);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     return t;
+ }
++static GLuint new_tex(GLenum fmt, int w, int h) { return new_tex_levels(fmt, w, h, 1); }
+ static void end_pass(void) { g_ts = g_zs = NULL; }
+-/* The render target's colour texture, made or remade to its size. */
++/* The game's size, w by h, for pixels on their way between memory and a
++ * colour texture drawn bigger: g_stg, made or grown to it. */
++static void stage(int w, int h) {
++    if (g_stg && g_stg_w >= w && g_stg_h >= h) return;
++    if (g_stg_fbo) glDeleteFramebuffers(1, &g_stg_fbo);
++    if (g_stg) glDeleteTextures(1, &g_stg);
++    g_stg_w = w > g_stg_w ? w : g_stg_w, g_stg_h = h > g_stg_h ? h : g_stg_h;
++    g_stg = new_tex(GL_RGBA8, g_stg_w, g_stg_h);
++    glGenFramebuffers(1, &g_stg_fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, g_stg_fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_stg, 0);
++}
++/* Levels for a picture w by h down to one pixel: the presenter shrinks a big one through them. */
++static int levels_for(int w, int h) {
++    int n = 1, m = w > h ? w : h;
++    while (m > 1) m >>= 1, n++;
++    return n;
++}
++/* The render target's colour texture, made or remade to its size (S times
++ * the surface's each way). */
+ static grec_t *target(surf_t *s) {
+     grec_t *r = rec(s);
+     if (!r->color || r->cw != s->w || r->ch != s->h) {
+         end_pass();                                      /* making the framebuffer binds it */
+         if (r->fbo) glDeleteFramebuffers(1, &r->fbo);
+         if (r->color) unpin(r->color), glDeleteTextures(1, &r->color);
+-        r->color = new_tex(GL_RGBA8, s->w, s->h);
++        r->color = S > 1 ? new_tex_levels(GL_RGBA8, s->w * S, s->h * S, levels_for(s->w * S, s->h * S))
++                         : new_tex(GL_RGBA8, s->w, s->h);
+         r->cw = s->w, r->ch = s->h;
+         glGenFramebuffers(1, &r->fbo);
+         glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+@@ -515,7 +554,7 @@ static grec_t *zbuffer(surf_t *z) {
+         if (r->depth) glDeleteRenderbuffers(1, &r->depth);
+         glGenRenderbuffers(1, &r->depth);
+         glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
+-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, z->w, z->h);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, z->w * S, z->h * S);
+         r->dw = z->w, r->dh = z->h;
+         r->depth_id = ++g_depth_ids;
+         r->depth_new = 1;
+@@ -532,8 +571,19 @@ static void upload(grec_t *r) {
+         if (b) {
+             to_rgba(&k, r->s->px, b);
+             glActiveTexture(GL_TEXTURE0);
+-            glBindTexture(GL_TEXTURE_2D, r->color);
+-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, k.w, k.h, GL_RGBA, GL_UNSIGNED_BYTE, b);
++            if (S == 1) {
++                glBindTexture(GL_TEXTURE_2D, r->color);
++                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, k.w, k.h, GL_RGBA, GL_UNSIGNED_BYTE, b);
++            } else {                                     /* at the game's size, then each pixel S by S */
++                stage(k.w, k.h);
++                glBindTexture(GL_TEXTURE_2D, g_stg);
++                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, k.w, k.h, GL_RGBA, GL_UNSIGNED_BYTE, b);
++                glBindFramebuffer(GL_READ_FRAMEBUFFER, g_stg_fbo);
++                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r->fbo);
++                glDisable(GL_SCISSOR_TEST);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                glBlitFramebuffer(0, 0, k.w, k.h, 0, 0, k.w * S, k.h * S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++            }
+         }
+         g_st.uploads++, g_st.up_ms += now_ms() - t0;
+         PROF(5, t0);
+@@ -587,7 +637,7 @@ static void begin_pass(surf_t *t, surf_t *z, int whole) {
+         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zr ? zr->depth : 0);
+         r->fbo_depth = want;
+     }
+-    glViewport(0, 0, t->w, t->h);
++    glViewport(0, 0, t->w * S, t->h * S);
+     if (whole) {                                         /* nothing of the old picture is kept: no need to load it */
+         GLenum a = GL_COLOR_ATTACHMENT0;
+         glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &a);
+@@ -660,6 +710,8 @@ static void j_batch(void *arg) {
+     begin_pass(t, q->z, 0);
+     glUseProgram(g_prog);
+     glUniform2f(g_u_size, (float)t->w, (float)t->h);
++    glUniform1f(g_u_ps, (float)S);
++    if (kind == 1) glLineWidth((float)S);
+     int zon = st->zenable && q->z, zf = st->zfunc >= 1 && st->zfunc <= 8 ? st->zfunc : 8;
+     if (zon) {
+         glEnable(GL_DEPTH_TEST);
+@@ -679,7 +731,7 @@ static void j_batch(void *arg) {
+     }
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, has_alpha(t));
+     glEnable(GL_SCISSOR_TEST);
+-    glScissor(st->clip_l, st->clip_t, st->clip_r - st->clip_l, st->clip_b - st->clip_t);
++    glScissor(st->clip_l * S, st->clip_t * S, (st->clip_r - st->clip_l) * S, (st->clip_b - st->clip_t) * S);
+     glUniform4i(g_u_a, tr != NULL, st->colorkey, st->bilinear, st->wrap_u);
+     glUniform4i(g_u_b, st->wrap_v, st->colorop, st->colorarg1, st->colorarg2);
+     glUniform4i(g_u_c, st->alphaop, st->alphaarg1, st->alphaarg2, st->alphatest);
+@@ -761,7 +813,7 @@ static void j_clear(void *v) {
+         bits |= GL_DEPTH_BUFFER_BIT;
+     }
+     glEnable(GL_SCISSOR_TEST);
+-    glScissor(l, tp, r - l, b - tp);
++    glScissor(l * S, tp * S, (r - l) * S, (b - tp) * S);
+     glClear(bits);
+     g_st.clears++;
+ }
+@@ -770,11 +822,22 @@ static void j_clear(void *v) {
+  * A download reads the colour into the record's pixel buffer; when it is
+  * done the buffer goes to the pixels in memory, and the record is clean
+  * unless a pass began on it since. */
++/* w by h: the game's size. A colour drawn bigger is made that size first
++ * (g_stg: GL keeps the order, so the next use of it waits for this read). */
+ static void read_into(GLuint fbo, GLuint *pbo, size_t *cap, int w, int h) {
+     size_t n = (size_t)w * (size_t)h * 4;
+     if (!*pbo) glGenBuffers(1, pbo);
+     glBindBuffer(GL_PIXEL_PACK_BUFFER, *pbo);
+     if (*cap < n) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)n, NULL, GL_STREAM_READ), *cap = n;
++    if (S > 1) {
++        stage(w, h);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_stg_fbo);
++        glDisable(GL_SCISSOR_TEST);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glBlitFramebuffer(0, 0, w * S, h * S, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++        fbo = g_stg_fbo;
++    }
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+@@ -989,6 +1052,15 @@ int hle_d3d_gles_present(surf_t *p, int x, int y, int w, int h, int out_w, int o
+         if (!g_vao_none) glGenVertexArrays(1, &g_vao_none);
+         glBindVertexArray(g_vao_none);
+         glActiveTexture(GL_TEXTURE0);
++        /* Drawn S times the game's size: the texture's own size, and its
++         * smaller levels made for a picture shown smaller than that. */
++        float tw = (float)(p->w * S), th = (float)(p->h * S);
++        int shrink = S > 1 && g_smp_mip && ((float)w < tw || (float)h < th);
++        if (S > 1 && g_smp_mip) {
++            glBindTexture(GL_TEXTURE_2D, a.tex);
++            glGenerateMipmap(GL_TEXTURE_2D);
++        }
++        GLuint smp_small = S > 1 && g_smp_mip ? g_smp_mip : g_smp_linear;
+         bars = bars && (x > 0 || y > 0 || x + w < out_w || y + h < out_h);
+         if (bars) {                                      /* the picture, tiny (row 0 its top row, as every texture here) */
+             if (!g_small) {
+@@ -1000,9 +1072,9 @@ int hle_d3d_gles_present(surf_t *p, int x, int y, int w, int h, int out_w, int o
+             glBindFramebuffer(GL_FRAMEBUFFER, g_small_fbo);
+             glViewport(0, 0, SMALL_W, SMALL_H);
+             glUniform4f(g_us_rect, -1.f, -1.f, 1.f, 1.f);
+-            glUniform4f(g_us_tex, (float)p->w, (float)p->h, 1.f, 1.f);
++            glUniform4f(g_us_tex, tw, th, 1.f, 1.f);
+             glBindTexture(GL_TEXTURE_2D, a.tex);
+-            glBindSampler(0, g_smp_linear);
++            glBindSampler(0, smp_small);
+             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         }
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+@@ -1018,9 +1090,11 @@ int hle_d3d_gles_present(surf_t *p, int x, int y, int w, int h, int out_w, int o
+         }
+         glUniform4f(g_us_rect, 2.f * (float)x / (float)out_w - 1.f, 1.f - 2.f * (float)y / (float)out_h,
+                     2.f * (float)(x + w) / (float)out_w - 1.f, 1.f - 2.f * (float)(y + h) / (float)out_h);
+-        glUniform4f(g_us_tex, (float)p->w, (float)p->h, smooth > 1 ? (float)smooth : 1.f, 1.f);
++        /* sharp at k: k of the game's pixels; S of the texture's are one of them */
++        float k = smooth > 1 && !shrink ? (float)smooth / (float)S : 1.f;
++        glUniform4f(g_us_tex, tw, th, k > 1.f ? k : 1.f, 1.f);
+         glBindTexture(GL_TEXTURE_2D, a.tex);             /* bound anew: what the other context drew is seen */
+-        glBindSampler(0, smooth ? g_smp_linear : 0);
++        glBindSampler(0, shrink ? g_smp_mip : smooth ? g_smp_linear : 0);
+         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         glBindSampler(0, 0);
+         glBindTexture(GL_TEXTURE_2D, 0);
+@@ -1119,7 +1193,8 @@ static int m_blit(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl,
+     glDisable(GL_BLEND);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, has_alpha(d));
+     glEnable(GL_SCISSOR_TEST);
+-    glScissor(l, t, r - l, b - t);
++    glScissor(l * S, t * S, (r - l) * S, (b - t) * S);
++    glUniform1i(g_ub_sc, S);
+     glUniform4i(g_ub_d, dl, dt, dr - dl, db - dt);
+     glUniform4i(g_ub_s, sl, st, sr - sl, sb - st);
+     glUniform4ui(g_ub_key, (GLuint)keyed, klo, khi, 0);
+@@ -1330,7 +1405,13 @@ static void j_enable(void *v) {
+     g_prog = program(k_vs, k_fs);
+     g_prog_blit = program(k_vs, k_fs_blit);
+     if (!g_prog || !g_prog_blit) { fprintf(stderr, "[gles] the shaders failed (%s): software rendering\n", ver ? ver : "?"); return; }
++    /* The scale: 1 to 4, and a 1024x768 surface drawn at it within the GPU's limits. */
++    GLint max_tex = 0, max_rb = 0;
++    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex), glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_rb);
++    S = hle_d3d_gles_scale < 1 ? 1 : hle_d3d_gles_scale > 4 ? 4 : hle_d3d_gles_scale;
++    while (S > 1 && (1024 * S > max_tex || 1024 * S > max_rb)) S--;
+     g_u_size = glGetUniformLocation(g_prog, "u_size");
++    g_u_ps = glGetUniformLocation(g_prog, "u_ps");
+     g_u_a = glGetUniformLocation(g_prog, "u_a"), g_u_b = glGetUniformLocation(g_prog, "u_b");
+     g_u_c = glGetUniformLocation(g_prog, "u_c"), g_u_d = glGetUniformLocation(g_prog, "u_d");
+     g_u_tf = glGetUniformLocation(g_prog, "u_tf"), g_u_fogc = glGetUniformLocation(g_prog, "u_fogc");
+@@ -1341,6 +1422,7 @@ static void j_enable(void *v) {
+     g_ub_d = glGetUniformLocation(g_prog_blit, "u_d"), g_ub_s = glGetUniformLocation(g_prog_blit, "u_s");
+     g_ub_key = glGetUniformLocation(g_prog_blit, "u_key");
+     g_ub_sh = glGetUniformLocation(g_prog_blit, "u_sh"), g_ub_bits = glGetUniformLocation(g_prog_blit, "u_bits");
++    g_ub_sc = glGetUniformLocation(g_prog_blit, "u_sc");
+     glUseProgram(g_prog_blit);
+     glUniform1i(glGetUniformLocation(g_prog_blit, "u_src"), 0);
+     g_prog_show = program(k_vs_show, k_fs_show);         /* without it, hle_d3d_gles_present says 0 */
+@@ -1354,6 +1436,11 @@ static void j_enable(void *v) {
+         glSamplerParameteri(g_smp_linear, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glSamplerParameteri(g_smp_linear, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glSamplerParameteri(g_smp_linear, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glGenSamplers(1, &g_smp_mip);                    /* a picture drawn bigger than it is shown, shrunk */
++        glSamplerParameteri(g_smp_mip, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++        glSamplerParameteri(g_smp_mip, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glSamplerParameteri(g_smp_mip, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glSamplerParameteri(g_smp_mip, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     }
+     glGenVertexArrays(1, &g_vao);
+     glBindVertexArray(g_vao);
+@@ -1377,6 +1464,8 @@ static void j_enable(void *v) {
+     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_UNSIGNED_BYTE, &zero);
+     tables();
+     fprintf(stderr, "[gles] drawing on %s (%s), on a thread of its own\n", (const char *)glGetString(GL_RENDERER), ver ? ver : "?");
++    if (S > 1 || hle_d3d_gles_scale > 1)
++        fprintf(stderr, "[gles] 3D drawn at %dx the game's size (asked for %d)\n", S, hle_d3d_gles_scale);
+     glFinish();                                          /* the programs and textures made: there for a context that shares them */
+     *rc = 0;
+ }
+diff --git a/runtime/win32hle/d3d_gles.h b/runtime/win32hle/d3d_gles.h
+index b28aad5..732b8a5 100644
+--- a/runtime/win32hle/d3d_gles.h
++++ b/runtime/win32hle/d3d_gles.h
+@@ -19,6 +19,12 @@ extern int (*hle_d3d_gles_enter)(void);
+  * GPU; HLE_GLESSTATS=1 a line every five seconds. */
+ int hle_d3d_gles_enable(void);
+ 
++/* Set before hle_d3d_gles_enable: Direct3D's surfaces drawn this many times
++ * their size each way on the GPU, 1 (the default) to 4 (less where the GPU's
++ * largest texture says). Finer triangles and edges; what goes between memory
++ * and the GPU stays the game's size. */
++extern int hle_d3d_gles_scale;
++
+ /* 1 (the default): a flip waits for the GPU to finish its frame, and the
+  * presenter shows that frame. 0: the presenter shows the frame before, and
+  * the game never waits (as d3d_metal.m). */

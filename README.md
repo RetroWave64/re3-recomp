@@ -184,6 +184,11 @@ they contain the game. Only `build/re3-recomp-<version>-android-arm64.apk` can b
   menus and anything the game writes to a surface itself still go through memory as before. `RE3_GPU=0` in `re3.env` (in the
   game folder) brings back the software rasteriser; it is also used when the device has no
   OpenGL ES 3 context to give.
+- OPTIONS > RESOLUTION: with the GPU renderer, models and effects can be drawn at 2× or 3×
+  the picture's size (`patches/pcrecomp-0010`): smooth edges and finer detail, at the same
+  frame rate. On the Thor the extra work is the GPU's alone (1024×768 at 3×: about 27% busy
+  in the attract demo). The pre-rendered backgrounds stay as they were made. ORIGINAL is the
+  default.
 
 The tracker's map is made again on the device after an update when its format changed.
 
