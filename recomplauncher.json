@@ -1,0 +1,15 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "re3-recomp",
+  "repo": "RetroWave64/re3-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your GOG Resident Evil 3 folder (the one with ResidentEvil3.exe).",
+      "help": "The whole installed game folder from GOG, copied to the device. The app recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "ResidentEvil3.exe" }
+    }
+  ]
+}
