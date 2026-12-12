@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the public APK: no game code in it. It makes the game on the phone from the user's own
 # ResidentEvil3.exe (lift with pcrecomp, compile and link with clang, about 3 minutes on the
-# AYN Thor), so it can be shared. Output: build/re3-recomp-<version>.apk (the version from git describe).
+# AYN Thor), so it can be shared. Output: build/re3-recomp-<version>-android-arm64.apk (the version from git describe).
 #
 # Needs what tools/build_android.sh needs, plus the project's .venv (capstone's Python part is
 # packed from it). Downloads the pinned Termux packages (clang, lld, Python, capstone; about
@@ -34,6 +34,6 @@ else
   TASK=assembleDebug; OUT=debug/app-debug.apk
 fi
 ( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true clean $TASK )
-APK="$HERE/build/re3-recomp-$(git -C "$HERE" describe --tags --always --dirty).apk"
+APK="$HERE/build/re3-recomp-$(git -C "$HERE" describe --tags --always --dirty)-android-arm64.apk"
 cp "$HERE/android/app/build/outputs/apk/$OUT" "$APK"
 ls -la "$APK"

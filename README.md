@@ -18,7 +18,7 @@ The code here is under the MIT license (LICENSE); it builds on
 
 ## Download
 
-[Releases](https://github.com/RetroWave64/re3-recomp/releases) has `re3-recomp-<version>.apk`, "RE3
+[Releases](https://github.com/RetroWave64/re3-recomp/releases) has `re3-recomp-<version>-android-arm64.apk`, "RE3
 (builds on device)": the app without any of the game in it. Install it on an arm64 Android 11+
 device (made for the AYN Thor), then choose your GOG game folder as described in
 [Putting the game on the device](#putting-the-game-on-the-device). The app copies the game
@@ -124,7 +124,7 @@ Windows).
 - **With the game in it** (steps 1-4): the APK holds the game's code, recompiled from your
   exe, so it is for your own devices only. The outputs (`gen/`, `out/`, `build/`, the APK)
   stay on your PC.
-- **Without the game** (`sh tools/build_ondevice.sh`, after step 1): `build/re3-recomp-<version>.apk`,
+- **Without the game** (`sh tools/build_ondevice.sh`, after step 1): `build/re3-recomp-<version>-android-arm64.apk`,
   "RE3 (builds on device)", holds the runtime, the tracker and a toolchain (pcrecomp's lifter
   on Python, clang and lld for Android) but none of the game. At setup it recompiles the
   user's own ResidentEvil3.exe and RE3_MERCE.exe on the device: about 2.5 minutes each on the
@@ -153,7 +153,7 @@ Windows).
    `adb install -r`, then set the game up as above.
 
 Don't share the APK made with the game in it, or anything else in `gen/`, `out/` or `build/`:
-they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
+they contain the game. Only `build/re3-recomp-<version>-android-arm64.apk` can be shared.
 
 ## Fixes
 
