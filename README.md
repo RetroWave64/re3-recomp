@@ -26,6 +26,21 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
 2.5 minutes each on the Thor. Leave about 2 GB free for setup; afterwards the app takes about 850 MB
 (the game files, and the compiler, kept for rebuilding after an update).
 
+## What's new since 1.3.0
+
+- **Direct3D on the GPU** (OpenGL ES 3.0, from [PR 1](https://github.com/RetroWave64/re3-recomp/pull/1)
+  by Mistermat2): the models and effects are drawn by the GPU instead of the CPU. On the Thor
+  the game uses about a third of the CPU it did at 1024×768, with the same picture.
+- **OPTIONS > RESOLUTION**: models and effects drawn at 2× or 3× the picture's size, for smooth
+  edges and finer detail at the same frame rate. ORIGINAL is the default.
+- **OPTIONS > CONTROLS**: MODERN moves Jill the way the left stick points on screen, with no
+  turning first; CLASSIC (the default) keeps the tank controls. The d-pad is always classic.
+- **Tactical reload**: press B while aiming to top up the weapon in hand from your ammo,
+  without emptying it first.
+- **OPTIONS > SCREEN**: STRETCH (the default), 4:3 with bars at the sides, or ZOOM.
+- Faster updates: the app keeps the game's compiled code, so an update that only changes
+  the app's own part rebuilds in seconds instead of minutes.
+
 ## What you get
 
 - The game recompiled to native ARM64 code, running full screen on the Thor's top screen
@@ -199,8 +214,8 @@ The tracker's map is made again on the device after an update when its format ch
 - Items page: the "Mines out" message and the guard during cutscenes are untested.
 - The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
   page actions in it are untested.
-- The GPU renderer was tested on one device (Mali-G57, Android 14), not yet on the Thor's
-  Adreno; if the picture is wrong there, `RE3_GPU=0` in `re3.env` turns it off.
+- The GPU renderer was tested on two devices: a Mali-G57 (Android 14) and the Thor's
+  Adreno 740. If the picture is wrong on yours, `RE3_GPU=0` in `re3.env` turns it off.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
   screens and tested only on it. On a phone with one screen the game should run with the
   mini-map and the touch controls, but that is untested: both were tried on the Thor's top
