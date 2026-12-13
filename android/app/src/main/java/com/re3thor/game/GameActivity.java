@@ -195,6 +195,8 @@ public class GameActivity extends SDLActivity {
         // The game's folder, for the native side: set before SDL starts the game's thread.
         try {
             android.system.Os.setenv(GameFiles.ENV_DIR, String.valueOf(GameFiles.dir(this)), true);
+            android.system.Os.setenv("RE3_CONTROLS", modernControls(this) ? "modern" : "classic", true);
+            android.system.Os.setenv("RE3_ASPECT", aspect(this), true);
             android.system.Os.setenv("RE3_SCALE", String.valueOf(scale(this)), true);
         } catch (android.system.ErrnoException e) {
             Log.w("game", "cannot set " + GameFiles.ENV_DIR, e);
@@ -303,6 +305,25 @@ public class GameActivity extends SDLActivity {
      *  bottom screen, ON always, OFF never. */
     public static final String PREF_MINIMAP = "minimap", MINIMAP_AUTO = "auto", MINIMAP_ON = "on", MINIMAP_OFF = "off";
     public static final String[] MINIMAPS = { MINIMAP_AUTO, MINIMAP_ON, MINIMAP_OFF };
+
+    /** SCREEN: how the game's 4:3 picture fills the screen (RE3_ASPECT, re3_main.c): stretched
+     *  over all of it (the default), 4:3 with bars at the sides, or zoomed to fill it at 4:3. */
+    public static final String PREF_ASPECT = "aspect";
+    public static final String[] ASPECTS = { "stretch", "4:3", "zoom" };
+
+    public static String aspect(android.content.Context c) {
+        String a = c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getString(PREF_ASPECT, ASPECTS[0]);
+        for (String s : ASPECTS) if (s.equals(a)) return s;
+        return ASPECTS[0];
+    }
+
+    /** CONTROLS: CLASSIC (tank) or MODERN, the left stick moving the character the way it
+     *  points on screen (re3_pad.c, RE3_CONTROLS). Classic by default. */
+    public static final String PREF_MODERN = "controls_modern";
+
+    public static boolean modernControls(android.content.Context c) {
+        return c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getBoolean(PREF_MODERN, false);
+    }
 
     /** RESOLUTION: the 3D drawn 1, 2 or 3 times the picture's size on the GPU (RE3_SCALE,
      *  re3_gles.c; pcrecomp patch 0010). 1, the game's own, by default. */

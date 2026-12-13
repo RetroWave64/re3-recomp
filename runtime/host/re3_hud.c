@@ -240,6 +240,18 @@ static int jill_free(const char *what, int slot) {
     return 0;
 }
 
+/* For CONTROLS MODERN (re3_pad.c): Jill on her feet and moving under control, no menu or event.
+ * Seen in play on the Thor (pad trace): 01 00 standing, 01 01 walking, 01 03 stepping back,
+ * 01 04 turning, 01 05 aiming; the standing routine (0x460300) sets 01 02 from the run key.
+ * 01 00 to 01 04 are hers to move; aiming and the rest keep tank controls. Each poll; the
+ * routine bytes go to *routine for the pad's trace. */
+int re3_jill_free(int *routine) {
+    if (!g_re3_booted) return 0;
+    uint8_t r0 = MEM8(A_PLAYER + 4), r1 = MEM8(A_PLAYER + 5), r2 = MEM8(A_PLAYER + 6);
+    if (routine) *routine = r0 << 16 | r1 << 8 | r2;
+    return r0 == 1 && r1 <= 0x04 && !game_paused();
+}
+
 /* The equip recipe above: the weapon in Jill's hands becomes the item in the slot. */
 static void equip(uint32_t inv, int slot, uint8_t item) {
     MEM16(A_PL_WEAPON) = (uint16_t)((MEM16(A_PL_WEAPON) & 0xFF00u) | item);
@@ -535,6 +547,36 @@ static int combine_now(int src, int dst, int choice) {
     return ACT_DONE;
 }
 
+/* ---- tactical reload (re3_pad.c: R + B while aiming) ----
+ * The game's own reload, started early. While Jill aims, the guns' shared aim code (0x464340,
+ * picked per weapon from 0x52A35C, its steps from 0x52A508) waits in step 1; firing an empty
+ * gun there asks 0x4DEB60(0) whether ammo for it is in the inventory and, if so, goes to step 4
+ * (0x4647EA: the word +6 = 4, step 4 at its start): 0x464AA0 plays the reload animation
+ * (0x70007) and, on its frame for it, calls 0x4DEB60(1), which fills the gun from the first
+ * matching stack, as many as it has room for (its limit, item info byte 1, less what it holds),
+ * and takes them off the stack (0x4DEA10); then back to step 1. Here the same is done with
+ * rounds still in the gun: when it isn't full and isn't unlimited (flag bits 3), the weapon
+ * uses the shared aim code, and 0x4DEB60(0) finds ammo.
+ * Returns 1 when the reload has started, 0 when there is none to do, -1 when not now (Jill not
+ * in step 1 of aiming: firing, raising or lowering the gun; or a menu or event). */
+int re3_tactical_reload(void) {
+    if (!g_re3_booted || game_paused() || MEM8(A_PLAYER + 4) != 1 || MEM8(A_PLAYER + 5) != 5) return 0;
+    if (MEM8(A_PLAYER + 6) != 1) return MEM8(A_PLAYER + 6) <= 3 ? -1 : 0;
+    uint32_t inv = MEM32(A_INV_PTR);
+    int n = slot_count(), eq = MEM8(inv + 0x128);
+    if (inv != A_SLOTS || eq >= n) return 0;
+    uint32_t A = inv + 4u * (uint32_t)eq;
+    uint8_t weapon = MEM8(A), had = MEM8(A + 1);
+    if (!weapon || weapon >= 0x20 || weapon != MEM8(A_PLAYER + 0x46) || (MEM8(A + 2) & 3) == 3) return 0;
+    if (MEM32(0x52A35Cu + 4u * weapon) != 0x464340u) return 0;
+    if (had >= MEM8(A_ITEM_INFO + 4u * weapon + 1)) return 0;
+    uint32_t check = 0;
+    if ((hle_call_guest(fn(0x4DEB60u), 1, &check) & 0xFF) != 0) return 0;    /* no ammo for it */
+    MEM16(A_PLAYER + 6) = 4;
+    fprintf(stderr, "[act] tactical reload: %02X holding %u, the game's reload (aim step 4)\n", weapon, had);
+    return 1;
+}
+
 /* ---- item names ----
  * As the status screen finds one (0x42F290): an item that turns into another once a flag is
  * set (its info byte 2, a bit of 0xA62078) is named as that one (byte - 0x55); the name is at
@@ -572,8 +614,37 @@ JNIEXPORT jstring JNICALL Java_com_re3thor_hud_NativeState_itemName(JNIEnv *env,
     return item_name(item, name, sizeof name) ? (*env)->NewStringUTF(env, name) : NULL;
 }
 
+/* For tests: RE3_GIVE in re3.env, a comma list of item:count (hex item, decimal count; e.g.
+ * 03:5,15:60 is a Hand Gun holding 5 and 60 H. Gun Bullets), put into empty slots once a run,
+ * the first time Jill stands under control with no menu or event. */
+static void give_test_items(void) {
+    static int done;
+    const char *s;
+    if (done || !g_re3_booted || MEM8(A_PLAYER + 4) != 1 || MEM8(A_PLAYER + 5) != 0 || game_paused()) return;
+    done = 1;
+    if (!(s = getenv("RE3_GIVE")) || !*s || MEM32(A_INV_PTR) != A_SLOTS) return;
+    int n = slot_count(), j = 0;
+    for (const char *p = s; *p && j < n; ) {
+        char *end;
+        unsigned item = (unsigned)strtoul(p, &end, 16), count = 1;
+        if (*end == ':') count = (unsigned)strtoul(end + 1, &end, 10);
+        while (j < n && MEM8(A_SLOTS + 4u * (uint32_t)j)) j++;
+        if (item > 0 && item < 0x90 && j < n) {
+            uint32_t a = A_SLOTS + 4u * (uint32_t)j;
+            MEM8(a) = (uint8_t)item;
+            MEM8(a + 1) = (uint8_t)(count > 255 ? 255 : count);
+            MEM16(a + 2) = info_flags((uint8_t)item);
+            fprintf(stderr, "[act] give slot %d: %02X x%u\n", j, item, count);
+        }
+        p = *end == ',' ? end + 1 : end;
+        if (end == p && *p) break;
+    }
+    MEM32(0xA35EF4u) |= 0x40000000u;
+}
+
 /* Called once a frame on the game thread (re3_pad.c's poll). */
 void re3_actions_poll(void) {
+    give_test_items();
     int req = g_act_req;
     if (req < 0 || !g_re3_booted) return;
     g_act_req = -1;

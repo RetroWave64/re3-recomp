@@ -343,6 +343,22 @@ public final class SetupActivity extends Activity {
                 ? "Sharper models and text; the device works about three times as hard and runs warmer."
                 : "About a third of the work of 1024×768: cooler, and steady in busy scenes.");
         menu.label(picture, () -> "PICTURE   " + (prefs.getBoolean(PREF_SHARP, false) ? "1024 × 768" : "640 × 480"));
+        // SCREEN: how the 4:3 picture fills the wide screen (RE3_ASPECT, re3_main.c)
+        java.util.function.IntSupplier aspectAt = () -> {
+            int i = java.util.Arrays.asList(GameActivity.ASPECTS).indexOf(GameActivity.aspect(this));
+            return i < 0 ? 0 : i;
+        };
+        Runnable flipAspect = () -> {
+            prefs.edit().putString(GameActivity.PREF_ASPECT,
+                    GameActivity.ASPECTS[(aspectAt.getAsInt() + 1) % GameActivity.ASPECTS.length]).apply();
+            menu.refresh();
+        };
+        TextView screen = menu.add("", flipAspect, flipAspect, () -> new String[] {
+                "The whole picture, stretched to fill the screen.",
+                "The picture as the game drew it, with black bars at the sides.",
+                "The screen filled at the right shape; the top and bottom are cut off.",
+        }[aspectAt.getAsInt()]);
+        menu.label(screen, () -> "SCREEN   " + new String[] { "STRETCH", "4 : 3", "ZOOM" }[aspectAt.getAsInt()]);
         // RESOLUTION: the 3D drawn 1, 2 or 3 times the picture's size on the GPU (RE3_SCALE)
         Runnable flipScale = () -> {
             prefs.edit().putInt(GameActivity.PREF_SCALE, GameActivity.scale(this) % GameActivity.SCALE_MAX + 1).apply();
@@ -401,6 +417,14 @@ public final class SetupActivity extends Activity {
             }
         });
         menu.label(touch, () -> "TOUCH   " + TouchPad.mode(this).toUpperCase(java.util.Locale.ROOT));
+        Runnable flipControls = () -> {
+            prefs.edit().putBoolean(GameActivity.PREF_MODERN, !prefs.getBoolean(GameActivity.PREF_MODERN, false)).apply();
+            menu.refresh();
+        };
+        TextView controls = menu.add("", flipControls, flipControls, () -> prefs.getBoolean(GameActivity.PREF_MODERN, false)
+                ? "The stick moves you the way you push it on screen. The d-pad stays tank controls."
+                : "Tank controls, as the game was made: up walks forward, left and right turn.");
+        menu.label(controls, () -> "CONTROLS   " + (prefs.getBoolean(GameActivity.PREF_MODERN, false) ? "MODERN" : "CLASSIC"));
         Runnable flipPerf = () -> {
             prefs.edit().putBoolean(GameActivity.PREF_PERF, !prefs.getBoolean(GameActivity.PREF_PERF, false)).apply();
             menu.refresh();
@@ -414,10 +438,12 @@ public final class SetupActivity extends Activity {
         menu.back = back;
 
         col.addView(picture);
+        col.addView(screen);
         col.addView(resolution);
         col.addView(tracker);
         col.addView(mini);
         col.addView(touch);
+        col.addView(controls);
         col.addView(perf);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
         gap.topMargin = (int) (8 * dp);
@@ -883,20 +909,60 @@ public final class SetupActivity extends Activity {
                 && (!new File(gameDir, GameActivity.EXE_MERCE).isFile() || OnDeviceBuild.ready(this, OnDeviceBuild.Game.MERCE));
     }
 
-    /** The public APK has no game code: it makes each game's library from its exe now in the app. */
+    /** The public APK has no game code: it makes each game's library from its exe now in the app.
+     *  Resident Evil 3 and The Mercenaries are made side by side: the lifter runs on one core
+     *  each, and their compiles share one pool. The bar shows both together, the words the first
+     *  game's steps until it is done. */
     private void buildGames() throws Exception {
-        buildGame(OnDeviceBuild.Game.RE3);
-        if (new File(gameDir, GameActivity.EXE_MERCE).isFile()) buildGame(OnDeviceBuild.Game.MERCE);
+        List<OnDeviceBuild.Game> todo = new ArrayList<>();
+        if (!OnDeviceBuild.ready(this, OnDeviceBuild.Game.RE3)) todo.add(OnDeviceBuild.Game.RE3);
+        if (new File(gameDir, GameActivity.EXE_MERCE).isFile() && !OnDeviceBuild.ready(this, OnDeviceBuild.Game.MERCE))
+            todo.add(OnDeviceBuild.Game.MERCE);
+        if (todo.isEmpty()) return;
+        ui.post(() -> bar.setProgress(0));
+        int n = todo.size();
+        double[] frac = new double[n];
+        boolean[] over = new boolean[n];
+        java.util.concurrent.ExecutorService pool = OnDeviceBuild.compilePool(this);
+        java.util.concurrent.ExecutorService games = java.util.concurrent.Executors.newFixedThreadPool(n);
+        List<java.util.concurrent.Future<?>> running = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            final int k = i;
+            final OnDeviceBuild.Game g = todo.get(i);
+            running.add(games.submit(() -> {
+                buildGame(g, pool, new OnDeviceBuild.Progress() {
+                    @Override public void step(String text) {
+                        boolean mine;
+                        synchronized (frac) { mine = k == 0 || over[0]; }
+                        if (mine) say(text);
+                    }
+                    @Override public void fraction(double f) {
+                        double sum = 0;
+                        synchronized (frac) {
+                            frac[k] = f;
+                            if (f >= 1) over[k] = true;
+                            for (double x : frac) sum += x;
+                        }
+                        progress((long) (sum / n * 1000), 1000);
+                    }
+                });
+                return null;
+            }));
+        }
+        try {
+            for (java.util.concurrent.Future<?> f : running) f.get();
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+        } finally {
+            games.shutdownNow();
+            pool.shutdownNow();
+        }
     }
 
-    private void buildGame(OnDeviceBuild.Game g) throws Exception {
-        if (OnDeviceBuild.ready(this, g)) return;
-        ui.post(() -> bar.setProgress(0));
+    private void buildGame(OnDeviceBuild.Game g, java.util.concurrent.ExecutorService pool,
+                           OnDeviceBuild.Progress p) throws Exception {
         try {
-            OnDeviceBuild.build(this, g, new File(gameDir, g.exe), new OnDeviceBuild.Progress() {
-                @Override public void step(String text) { say(text); }
-                @Override public void fraction(double f) { progress((long) (f * 1000), 1000); }
-            });
+            OnDeviceBuild.build(this, g, new File(gameDir, g.exe), pool, p);
         } catch (Exception e) {
             Log.w(TAG, "on-device build failed", e);
             throw new SetupException("Making " + (g == OnDeviceBuild.Game.RE3 ? "the game" : "The Mercenaries")
