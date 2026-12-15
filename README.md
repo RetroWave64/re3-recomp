@@ -26,7 +26,7 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
 2.5 minutes each on the Thor. Leave about 2 GB free for setup; afterwards the app takes about 850 MB
 (the game files, and the compiler, kept for rebuilding after an update).
 
-## What's new since 1.3.0
+## New in 1.4.0
 
 - **Direct3D on the GPU** (OpenGL ES 3.0, from [PR 1](https://github.com/RetroWave64/re3-recomp/pull/1)
   by Mistermat2): the models and effects are drawn by the GPU instead of the CPU. On the Thor
