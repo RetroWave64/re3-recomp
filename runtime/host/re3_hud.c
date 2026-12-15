@@ -53,6 +53,8 @@ static uint32_t fn(uint32_t va) {
     case 0x453820u: return 0x453890u;
     case 0x453640u: return 0x4536B0u;
     case 0x454A50u: return 0x454AC0u;
+    case 0x464340u: return 0x464420u;   /* the guns' shared aim code (tactical reload) */
+    case 0x4DEB60u: return 0x4DEC40u;   /* ammo for the gun in hand: look (0) or load (1) */
     }
     fprintf(stderr, "[hud] no Mercenaries address for %06X\n", va);
     return 0;
@@ -557,21 +559,31 @@ static int combine_now(int src, int dst, int choice) {
  * and takes them off the stack (0x4DEA10); then back to step 1. Here the same is done with
  * rounds still in the gun: when it isn't full and isn't unlimited (flag bits 3), the weapon
  * uses the shared aim code, and 0x4DEB60(0) finds ammo.
+ * In RE3_MERCE.exe both functions are 0xE0 further on (fn()); the table and the data are the same.
  * Returns 1 when the reload has started, 0 when there is none to do, -1 when not now (Jill not
  * in step 1 of aiming: firing, raising or lowering the gun; or a menu or event). */
+#define NO_RELOAD(...) do { fprintf(stderr, "[act] no tactical reload: " __VA_ARGS__); return 0; } while (0)
 int re3_tactical_reload(void) {
-    if (!g_re3_booted || game_paused() || MEM8(A_PLAYER + 4) != 1 || MEM8(A_PLAYER + 5) != 5) return 0;
-    if (MEM8(A_PLAYER + 6) != 1) return MEM8(A_PLAYER + 6) <= 3 ? -1 : 0;
+    if (!g_re3_booted || game_paused() || MEM8(A_PLAYER + 4) != 1 || MEM8(A_PLAYER + 5) != 5)
+        NO_RELOAD("not aiming (routine %02X %02X, paused %d)\n", MEM8(A_PLAYER + 4), MEM8(A_PLAYER + 5), game_paused());
+    if (MEM8(A_PLAYER + 6) != 1) {
+        if (MEM8(A_PLAYER + 6) <= 3) return -1;
+        NO_RELOAD("aim step %u\n", MEM8(A_PLAYER + 6));
+    }
     uint32_t inv = MEM32(A_INV_PTR);
     int n = slot_count(), eq = MEM8(inv + 0x128);
-    if (inv != A_SLOTS || eq >= n) return 0;
+    if (inv != A_SLOTS || eq >= n) NO_RELOAD("inventory %08X, slot %d of %d\n", inv, eq, n);
     uint32_t A = inv + 4u * (uint32_t)eq;
     uint8_t weapon = MEM8(A), had = MEM8(A + 1);
-    if (!weapon || weapon >= 0x20 || weapon != MEM8(A_PLAYER + 0x46) || (MEM8(A + 2) & 3) == 3) return 0;
-    if (MEM32(0x52A35Cu + 4u * weapon) != 0x464340u) return 0;
-    if (had >= MEM8(A_ITEM_INFO + 4u * weapon + 1)) return 0;
+    if (!weapon || weapon >= 0x20 || weapon != MEM8(A_PLAYER + 0x46) || (MEM8(A + 2) & 3) == 3)
+        NO_RELOAD("weapon %02X in slot %d, %02X in hand, flags %02X\n", weapon, eq, MEM8(A_PLAYER + 0x46), MEM8(A + 2));
+    if (MEM32(0x52A35Cu + 4u * weapon) != fn(0x464340u))
+        NO_RELOAD("weapon %02X aims with %08X, not the shared code\n", weapon, MEM32(0x52A35Cu + 4u * weapon));
+    if (had >= MEM8(A_ITEM_INFO + 4u * weapon + 1))
+        NO_RELOAD("weapon %02X full (%u of %u)\n", weapon, had, MEM8(A_ITEM_INFO + 4u * weapon + 1));
     uint32_t check = 0;
-    if ((hle_call_guest(fn(0x4DEB60u), 1, &check) & 0xFF) != 0) return 0;    /* no ammo for it */
+    uint32_t got = hle_call_guest(fn(0x4DEB60u), 1, &check);
+    if ((got & 0xFF) != 0) NO_RELOAD("no ammo for weapon %02X (check %08X)\n", weapon, got);
     MEM16(A_PLAYER + 6) = 4;
     fprintf(stderr, "[act] tactical reload: %02X holding %u, the game's reload (aim step 4)\n", weapon, had);
     return 1;
