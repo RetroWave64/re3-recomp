@@ -107,7 +107,9 @@ final class GameMap {
             link.set = s;
             link.entry = e;
             link.positioned = l.length() < 3 || l.getInt(2) != 0;
+            // the map file's own names (made on the PC) first, then RoomNames'
             link.name = names != null ? names.optString(id, null) : null;
+            if (link.name == null || link.name.isEmpty()) link.name = RoomNames.get(id);
             g.links.put(id, link);
         }
         return g;

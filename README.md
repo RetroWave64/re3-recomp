@@ -50,6 +50,9 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
     Jill's position; drag, pinch to zoom, double-tap for a full-screen map; buildings with
     more than one floor (the police station) show the floor you're on
   - doors drawn like the game's own map: yellow if they open, red if locked
+  - the room's name (RE3 names only a few rooms itself; these are the names fans use, most of
+    them from [evilresource.com](https://www.evilresource.com/resident-evil-3-nemesis/maps)'s
+    maps)
   - the items still left in each room
   - Jill's condition (Fine, Caution, Danger, Poison, Virus) with the game's heartbeat
   - the equipped weapon with its loaded and spare ammo
