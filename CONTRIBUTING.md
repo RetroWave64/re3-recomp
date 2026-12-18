@@ -33,7 +33,7 @@ are often the whole story.
 
 ## Building and changing it
 
-The README's [Building the APK](README.md#building-the-apk) section has the tools and steps.
+[docs/building.md](docs/building.md) has the tools and steps.
 Where things live:
 
 - `tools/lift.py`: drives [pcrecomp](https://github.com/sp00nznet/pcrecomp) over the exe; the
